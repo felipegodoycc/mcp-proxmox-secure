@@ -1,0 +1,24 @@
+# Security
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub's **Report a vulnerability** button (Security tab), not in a public issue.
+
+## Threat model
+
+mcp-proxmox-secure gives an AI assistant access to your infrastructure. It is designed around these assumptions:
+
+| Threat | Mitigation | Residual risk |
+| --- | --- | --- |
+| The model is manipulated, for example by instructions hidden in a log it reads (prompt injection) | Changes never run in the tool call. A person approves the exact command in Telegram. Read tools can only run fixed commands. | You approve something harmful because the stated reason looked plausible. Read the command, not the reason. |
+| A client token leaks | Tokens are stored as SHA-256 digests, compared in constant time, and identify the client in the audit log. The server should only listen on a trusted network. | Whoever holds the token can read everything the read tools expose and can queue requests, which still need approval. |
+| The read SSH key leaks | The key is pinned to `mcp-guest-read` and accepted only from the server's IP (`from=` in `authorized_keys`). The guest validates every request again. | Read access to logs and status. |
+| The server is compromised | Dedicated user, systemd sandboxing, secrets in files readable only by the service, no `Sys.Modify` on the Proxmox tokens. | **The ops key gives root on every guest that trusts it, without approval.** The ops token can power off guests and roll back snapshots. Keep the server minimal and patched. Short-lived SSH certificates are on the roadmap. |
+| Someone presses Approve who should not | Only listed Telegram user ids, in the configured chat, before expiry. Each action can be claimed once. | Your Telegram account becomes an approval credential: protect it with 2FA. |
+| Secrets end up in model context | Best-effort masking of common secret patterns. No read tool opens configuration files. | Masking is pattern-based and can miss things. Whatever the tools return is sent to the model provider. |
+
+## What is out of scope
+
+- Deleting guests, disks or storage, and changing firewall, permissions or cluster networking: no tool exists for these.
+- Proxmox host maintenance: not implemented.
+- Public exposure: the server has no OAuth and is not meant to face the internet.

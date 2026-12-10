@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mcp-proxmox-secure"
+dynamic = ["version"]
+description = "MCP server to operate Proxmox VE guests (LXC and VMs): free reads, human approval in Telegram for every change"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+keywords = ["mcp", "proxmox", "homelab", "llm", "model-context-protocol", "sre"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: No Input/Output (Daemon)",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: System :: Systems Administration",
+]
+dependencies = [
+  "mcp>=2.3,<3",
+  "httpx>=0.27",
+  "uvicorn>=0.30",
+  "starlette>=0.40",
+  "pydantic>=2.7",
+]
+
+[project.urls]
+Homepage = "https://github.com/felipegodoycc/mcp-proxmox-secure"
+Issues = "https://github.com/felipegodoycc/mcp-proxmox-secure/issues"
+
+[project.scripts]
+mcp-proxmox-secure = "mcp_proxmox_secure.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "anyio>=4", "ruff>=0.6"]
+
+[tool.hatch.version]
+path = "src/mcp_proxmox_secure/__init__.py"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "RUF"]
+ignore = ["S101", "S603", "S607", "ASYNC109"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106", "S108"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]

@@ -1,0 +1,24 @@
+# docker compose up -d --build
+# /etc/mcp-proxmox-secure on the host holds config.toml, secrets/ and ssh/ (see README).
+# The SSH private keys must be readable by uid 10001 and nobody else (chown 10001, chmod 600).
+services:
+  mcp-proxmox-secure:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8765:8765"            # bind to a LAN or Tailscale address, e.g. "192.0.2.5:8765:8765"
+    volumes:
+      - /etc/mcp-proxmox-secure:/etc/mcp-proxmox-secure:ro
+      - state:/var/lib/mcp-proxmox-secure
+      - audit:/var/log/mcp-proxmox-secure
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  state:
+  audit:

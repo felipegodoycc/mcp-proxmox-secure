@@ -1,0 +1,86 @@
+import json
+
+import httpx
+import pytest
+from conftest import TOKEN
+from mcp import Client
+
+from mcp_proxmox_secure import approvals
+from mcp_proxmox_secure.server import BearerAuth, build, client_for
+
+
+@pytest.mark.anyio
+async def test_tool_levels_are_annotated(ops) -> None:
+    async with Client(build(ops)) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    assert tools["guest_journal"].annotations.read_only_hint is True
+    assert tools["guest_run_command"].annotations.destructive_hint is True
+    assert not any("delete" in name or "destroy" in name for name in tools)
+
+
+@pytest.mark.anyio
+async def test_read_tool_redacts(ops) -> None:
+    async with Client(build(ops)) as c:
+        res = await c.call_tool("guest_journal", {"vmid": 107, "unit": "n8n", "lines": 20})
+    assert not res.is_error
+    assert "abc" not in res.content[0].text
+    assert ops.ssh.reads == [("journal", "n8n", "20", "-")]
+
+
+@pytest.mark.anyio
+async def test_change_waits_for_approval_then_snapshots_and_runs(ops) -> None:
+    async with Client(build(ops)) as c:
+        res = await c.call_tool("guest_restart_service", {"vmid": 107, "unit": "n8n", "reason": "n8n is stuck"})
+    assert not res.is_error
+    assert ops.ssh.ops_calls == []  # nothing ran yet
+    action = ops.tg.asked[0]
+    assert "systemctl restart n8n" in action.summary
+
+    await ops.decide(action.id, True, "telegram:7:felipe")
+    assert ops.pve.posts[0][0] == "/nodes/node1/lxc/107/snapshot"  # snapshot first
+    assert ops.ssh.ops_calls[0].startswith("systemctl restart n8n")
+    assert ops.store.get(action.id).status == approvals.DONE
+
+    await ops.decide(action.id, True, "telegram:7:felipe")  # replay
+    assert len(ops.ssh.ops_calls) == 1
+
+
+@pytest.mark.anyio
+async def test_rejected_action_never_runs(ops) -> None:
+    async with Client(build(ops)) as c:
+        await c.call_tool("guest_run_command", {"vmid": 107, "command": "cat /etc/n8n.env", "reason": "user asked"})
+    action = ops.tg.asked[0]
+    await ops.decide(action.id, False, "telegram:7:felipe")
+    assert ops.ssh.ops_calls == []
+    assert ops.store.get(action.id).status == approvals.REJECTED
+
+
+@pytest.mark.anyio
+async def test_invalid_input_and_missing_host_are_refused(ops) -> None:
+    async with Client(build(ops)) as c:
+        bad_unit = await c.call_tool("guest_restart_service", {"vmid": 107, "unit": "a;reboot", "reason": "x" * 10})
+        no_host = await c.call_tool("guest_restart_service", {"vmid": 108, "unit": "n8n", "reason": "x" * 10})
+        bad_read = await c.call_tool("guest_services", {"vmid": 107, "unit": "a;id"})
+    assert bad_unit.is_error and no_host.is_error and bad_read.is_error
+    assert ops.ssh.reads == []
+    assert ops.tg.asked == []
+
+
+def test_audit_log_is_written(ops) -> None:
+    ops.audit.write(tool="x", level=0)
+    line = json.loads(ops.cfg.audit_log.read_text().splitlines()[-1])
+    assert line["tool"] == "x"
+
+
+@pytest.mark.anyio
+async def test_http_requires_a_known_token(ops) -> None:
+    async def ok_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    transport = httpx.ASGITransport(app=BearerAuth(ok_app, ops.cfg.clients))
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as http:
+        assert (await http.post("/mcp")).status_code == 401
+        assert (await http.post("/mcp", headers={"Authorization": "Bearer wrong"})).status_code == 401
+        assert (await http.post("/mcp", headers={"Authorization": f"Bearer {TOKEN}"})).status_code == 200
+    assert client_for(f"Bearer {TOKEN}", ops.cfg.clients) == "claude-code"

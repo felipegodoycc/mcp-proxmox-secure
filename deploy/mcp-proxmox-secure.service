@@ -1,0 +1,31 @@
+[Unit]
+Description=mcp-proxmox-secure (MCP server for Proxmox VE guests)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mcp-proxmox-secure
+Group=mcp-proxmox-secure
+ExecStart=/opt/mcp-proxmox-secure/bin/mcp-proxmox-secure serve --config /etc/mcp-proxmox-secure/config.toml
+Restart=on-failure
+RestartSec=5
+StateDirectory=mcp-proxmox-secure
+LogsDirectory=mcp-proxmox-secure
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
