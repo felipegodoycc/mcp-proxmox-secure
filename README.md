@@ -72,39 +72,47 @@ Output from read tools goes through best-effort secret masking (passwords, token
 - VMs need the QEMU guest agent installed and enabled for the installer to reach them (LXC need nothing).
 - A Telegram bot (from [@BotFather](https://t.me/BotFather)), the chat id where approvals are posted and your Telegram user id. To find both ids, send a message to your bot and open `https://api.telegram.org/bot<token>/getUpdates`.
 
-## Quick start: install on a Proxmox node (recommended)
+## Quick start: an LXC with HA (recommended)
 
 On any node of the cluster, as root:
 
 ```bash
 git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-secure
-/root/mcp-proxmox-secure/pve/install.sh
+/root/mcp-proxmox-secure/pve/install.sh --server lxc
 ```
 
-The installer:
+The installer, run from the node:
 
-1. creates the `mcp@pve` user, the two API tokens and the SSH identities;
-2. lists the cluster's running guests and lets you pick which ones to pair, and which of them may receive approved changes (the others stay read-only);
-3. sets up each guest from the node, on whichever node it runs: LXC through `pct exec`, VMs through the QEMU guest agent. It reads each guest's SSH host key from inside the guest, so there is no trust-on-first-use;
-4. writes `/etc/mcp-proxmox-secure/config.toml`, asks for the Telegram bot token, chat id and your user id;
-5. installs the server in a virtualenv (`/opt/mcp-proxmox-secure`), runs it as an unprivileged system user under a sandboxed systemd unit, and prints the command to add it to Claude Code.
+1. creates a small LXC for the server (Debian 13, unprivileged, 512 MB, static IP), or reuses one you name with `--ct`;
+2. creates the `mcp@pve` user, the two API tokens and the SSH identities;
+3. lists the cluster's running guests and lets you pick which ones to pair, and which of them may receive approved changes (the others stay read-only);
+4. sets up each guest from the node, on whichever node it runs: LXC through `pct exec`, VMs through the QEMU guest agent. It reads each guest's SSH host key from inside the guest, so there is no trust-on-first-use. Each guest only accepts the MCP keys from the LXC's IP;
+5. writes the configuration, asks for the Telegram bot token, chat id and your user id, copies everything into the LXC and installs the server there (virtualenv, unprivileged user, sandboxed systemd unit);
+6. adds the LXC to HA and replicates its disk to another node with ZFS replication, if you agree, and prints the command to add the server to Claude Code.
 
-Run it again to pair more guests: keys, tokens and your config edits are kept. It also takes flags for unattended use (`--guests 103,105 --ops-guests 105 --yes`); see `--help`.
+The configuration lives in the LXC, not on the nodes. Run the installer again, from any node, to pair more guests: it reads the configuration back from the LXC, adds the new guests and keeps your keys, tokens and edits. It also takes flags for unattended use (`--ct 110 --ct-ip 192.168.1.70/24 --ct-gw 192.168.1.1 --guests 103,105 --ops-guests 105 --yes`); see `--help`.
 
-### Why on a node
+### Why an LXC with HA
 
-- **No extra guest to maintain**, and no circular dependency: the tool you use to debug guests does not live in one of them.
-- **One command sets up both sides.** The node already reaches every guest (`pct`, guest agent, the cluster's root SSH between nodes), so nothing has to be copied by hand.
-- **It keeps working when guests fail**, which is exactly when you need it.
+- **It survives a node failure.** If the LXC's node goes down, HA restarts it on another node, from the last replicated copy of its disk. The server talks to every node's API and moves on to the next one when a node does not answer, and it reaches guests over SSH by their own IP, so nothing in it is tied to one node.
+- **The hypervisors stay clean.** The nodes get no extra software and keep no MCP secrets. The LXC never gets root on the nodes: pairing, which needs root, happens once from the node you run the installer on.
+- **A bug in the server stays in a container.** An unprivileged LXC is one more wall between an attacker and the cluster.
 
-### What it costs you (read this)
+### Limits
 
-- **It adds software to the hypervisor.** The server is a Python process listening on port 8765 of the node. It runs as an unprivileged user with systemd sandboxing, but a remote code execution bug in it plus a local privilege escalation would give an attacker the node, and through the cluster's root SSH, the whole cluster. In a dedicated LXC the same bug stays inside the container. Keep the port on your LAN or VPN, never on the internet.
-- **The ops key lives on the hypervisor.** It is root on every guest you allowed changes on. Anyone who reads it can use it without Telegram.
-- **It is not highly available.** If that node goes down, the MCP goes down with it. Run the installer on another node to move it (only one instance per Telegram bot).
-- **Proxmox upgrades and support.** The only system package it may install is `python3-venv`; everything else stays in `/opt/mcp-proxmox-secure`. Do not run it in Docker on the node: Proxmox [recommends](https://pve.proxmox.com/pve-docs/chapter-pct.html) running application containers inside a VM.
+- **Recovery is not instant.** HA first has to fence the failed node, then start the LXC elsewhere: expect a few minutes without the MCP.
+- **Replication runs every 15 minutes.** An approval pressed after the last copy is lost in a failover; the action stays pending and expires. It never runs twice.
+- **HA needs quorum and room.** A two-node cluster needs a QDevice, and the surviving node needs free memory for the guests HA moves to it. Without ZFS (or shared storage), HA cannot restart the LXC on another node.
+- **Guests on the failed node** are down too unless they are in HA. The MCP can only tell you they are stopped.
 
-If that trade-off is not for you, run the server elsewhere (below). The installer still does the Proxmox and guest side for you.
+## Alternative: on a Proxmox node
+
+`install.sh --server node` installs the server on the node itself, in a virtualenv under `/opt/mcp-proxmox-secure`, with the same unprivileged user and systemd sandboxing. It is the simplest setup: no extra guest, and it keeps working when guests fail. But:
+
+- **It adds software to the hypervisor.** A remote code execution bug in the server plus a local privilege escalation would give an attacker the node and, through the cluster's root SSH, the whole cluster. Keep port 8765 on your LAN or VPN, never on the internet.
+- **The ops key lives on the hypervisor.** It is root on every guest you allowed changes on, and anyone who reads it can use it without Telegram.
+- **It is not highly available.** If that node goes down, the MCP goes down with it.
+- The only system package it may install is `python3-venv`. Do not run it in Docker on the node: Proxmox [recommends](https://pve.proxmox.com/pve-docs/chapter-pct.html) running application containers inside a VM.
 
 ## Other ways to run the server
 
@@ -117,15 +125,15 @@ git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-
 /root/mcp-proxmox-secure/pve/install.sh --server none --mcp-ip <IP of the machine that will run the server>
 ```
 
-This does everything except installing the server, and leaves the configuration in `/root/mcp-proxmox-secure-config`. `--mcp-ip` matters: each guest only accepts the MCP keys from that address.
+This does everything except installing the server (Telegram questions and client token included), and leaves the configuration in `/root/mcp-proxmox-secure-config`. `--mcp-ip` matters: each guest only accepts the MCP keys from that address.
 
 ### Step 2, manual: finish the configuration
 
 In `/root/mcp-proxmox-secure-config`:
 
-1. Edit `[telegram]` in `config.toml` (`chat_id`, `approver_ids`) and write the bot token, alone on one line, to `secrets/telegram-bot-token`.
+1. If you skipped the Telegram questions, fill in `[telegram]` in `config.toml` (`chat_id`, `approver_ids`) and write the bot token, alone on one line, to `secrets/telegram-bot-token`.
 2. Copy the directory to the server machine as `/etc/mcp-proxmox-secure` (the paths in `config.toml` point there): `scp -r /root/mcp-proxmox-secure-config root@<server>:/etc/mcp-proxmox-secure`.
-3. On the server machine, create a client token and paste the line it prints under `[clients]`: `mcp-proxmox-secure new-client-token claude-code` (with Docker: `docker compose run --rm mcp-proxmox-secure new-client-token claude-code`).
+3. The installer printed a client token for Claude Code. For more clients, or if you lost it, create one on the server machine and paste the line it prints under `[clients]`: `mcp-proxmox-secure new-client-token claude-code` (with Docker: `docker compose run --rm mcp-proxmox-secure new-client-token claude-code`).
 
 ### Step 3a: Docker Compose
 
@@ -152,24 +160,6 @@ uvx --from git+https://github.com/felipegodoycc/mcp-proxmox-secure mcp-proxmox-s
 ```
 
 Set `host = "127.0.0.1"` in `[server]` if only this machine's clients use it.
-
-### Step 3c: systemd in a dedicated LXC
-
-The most isolated option for always-on use:
-
-```bash
-apt install -y python3-venv openssh-client
-python3 -m venv /opt/mcp-proxmox-secure
-/opt/mcp-proxmox-secure/bin/pip install git+https://github.com/felipegodoycc/mcp-proxmox-secure
-useradd --system --home-dir /var/lib/mcp-proxmox-secure --shell /usr/sbin/nologin mcp-proxmox-secure
-chown -R root:mcp-proxmox-secure /etc/mcp-proxmox-secure
-find /etc/mcp-proxmox-secure -type d -exec chmod 0750 {} + && find /etc/mcp-proxmox-secure -type f -exec chmod 0640 {} +
-chown mcp-proxmox-secure /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
-chmod 0600 /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
-curl -fsSLo /etc/systemd/system/mcp-proxmox-secure.service \
-  https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/deploy/mcp-proxmox-secure.service
-systemctl daemon-reload && systemctl enable --now mcp-proxmox-secure
-```
 
 ### Without the installer
 

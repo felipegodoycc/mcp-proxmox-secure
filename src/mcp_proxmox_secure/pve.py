@@ -15,8 +15,10 @@ class PVEError(Exception):
 
 
 class PVE:
-    def __init__(self, url: str, read_token: str, ops_token: str, verify: str | bool = True) -> None:
-        self._http = httpx.AsyncClient(base_url=f"{url}/api2/json", verify=verify, timeout=30)
+    def __init__(self, urls: list[str], read_token: str, ops_token: str, verify: str | bool = True) -> None:
+        # one URL per cluster node: if a node is down, use the next one
+        self._urls = [f"{u.rstrip('/')}/api2/json" for u in urls]
+        self._http = httpx.AsyncClient(verify=verify, timeout=httpx.Timeout(30, connect=5))
         self._read = {"Authorization": f"PVEAPIToken={read_token}"}
         self._ops = {"Authorization": f"PVEAPIToken={ops_token}"}
 
@@ -24,7 +26,17 @@ class PVE:
         await self._http.aclose()
 
     async def _call(self, method: str, path: str, ops: bool, **kw: Any) -> Any:
-        resp = await self._http.request(method, path, headers=self._ops if ops else self._read, **kw)
+        headers = self._ops if ops else self._read
+        for i, base in enumerate(self._urls):
+            try:
+                resp = await self._http.request(method, base + path, headers=headers, **kw)
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # only failures before the request was sent: retrying them cannot run an action twice
+                if i == len(self._urls) - 1:
+                    raise
+        if i:  # try the node that answered first next time
+            self._urls.insert(0, self._urls.pop(i))
         if resp.status_code >= 400:
             raise PVEError(f"{method} {path}: HTTP {resp.status_code} {resp.reason_phrase} {resp.text[:300]}")
         return resp.json().get("data")

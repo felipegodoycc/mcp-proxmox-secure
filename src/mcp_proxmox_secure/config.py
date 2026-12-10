@@ -32,7 +32,7 @@ class Config:
     audit_log: Path
     state_db: Path
     # proxmox
-    pve_url: str
+    pve_urls: list[str]
     pve_verify: str | bool
     pve_read_token: str
     pve_ops_token: str
@@ -78,7 +78,7 @@ def load(path: str | Path) -> Config:
         clients=clients,
         audit_log=Path(srv.get("audit_log", "/var/log/mcp-proxmox-secure/audit.jsonl")),
         state_db=Path(srv.get("state_db", "/var/lib/mcp-proxmox-secure/state.db")),
-        pve_url=pve["url"].rstrip("/"),
+        pve_urls=[pve["url"]] if isinstance(pve["url"], str) else list(pve["url"]),
         pve_verify=pve.get("ca_bundle", True),
         pve_read_token=_secret(pve["read_token_file"]),
         pve_ops_token=_secret(pve["ops_token_file"]),

@@ -16,7 +16,7 @@ state_db = "/var/lib/mcp-proxmox-secure/state.db"
 # my-agent = "<sha256 hex>"
 
 [pve]
-url = "https://192.0.2.10:8006"
+url = ["https://192.0.2.10:8006", "https://192.0.2.11:8006"]   # every node: if one is down, the next is used
 ca_bundle = "/etc/mcp-proxmox-secure/pve-root-ca.pem"   # /etc/pve/pve-root-ca.pem from a node
 read_token_file = "/etc/mcp-proxmox-secure/secrets/pve-read-token"  # one line: mcp@pve!read=<secret>
 ops_token_file = "/etc/mcp-proxmox-secure/secrets/pve-ops-token"    # one line: mcp@pve!ops=<secret>
