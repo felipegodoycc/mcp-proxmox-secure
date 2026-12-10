@@ -20,7 +20,13 @@ done
 [[ $read_key == ssh-* ]] || { echo "--read-key must be an SSH public key" >&2; exit 2; }
 [[ -z $ops_key || $ops_key == ssh-* ]] || { echo "--ops-key must be an SSH public key" >&2; exit 2; }
 
-command -v sudo >/dev/null || { apt-get update -qq && apt-get install -y -qq sudo; }
+missing=()
+command -v sudo >/dev/null || missing+=(sudo)
+command -v sshd >/dev/null || [[ -x /usr/sbin/sshd ]] || missing+=(openssh-server)
+if ((${#missing[@]})); then
+	apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
+fi
+systemctl enable --now ssh >/dev/null 2>&1 || true
 
 install -o root -g root -m 0755 mcp-guest-read /usr/local/sbin/mcp-guest-read
 install -o root -g root -m 0755 mcp-guest-ops /usr/local/sbin/mcp-guest-ops
@@ -44,6 +50,8 @@ echo 'mcp-read ALL=(root) NOPASSWD: /usr/local/sbin/mcp-guest-read *' >>"$sudoer
 if [[ -n $ops_key ]]; then
 	add_user mcp-ops /usr/local/sbin/mcp-guest-ops "$ops_key"
 	echo 'mcp-ops ALL=(root) NOPASSWD: /usr/local/sbin/mcp-guest-ops *' >>"$sudoers"
+elif [[ -f /var/lib/mcp-ops/.ssh/authorized_keys ]]; then
+	: >/var/lib/mcp-ops/.ssh/authorized_keys # guest switched to read-only: revoke the ops key
 fi
 visudo -cqf "$sudoers"
 install -o root -g root -m 0440 "$sudoers" /etc/sudoers.d/mcp-guest

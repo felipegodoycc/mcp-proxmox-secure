@@ -1,4 +1,19 @@
+<div align="center">
+
 # mcp-proxmox-secure
+
+**Let AI assistants debug your Proxmox guests. Changes only run after you approve them in Telegram.**
+
+[![CI](https://github.com/felipegodoycc/mcp-proxmox-secure/actions/workflows/ci.yml/badge.svg)](https://github.com/felipegodoycc/mcp-proxmox-secure/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/felipegodoycc/mcp-proxmox-secure)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Proxmox VE](https://img.shields.io/badge/Proxmox%20VE-9-E57000?logo=proxmox&logoColor=white)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-6E56CF)](https://modelcontextprotocol.io)
+[![Stars](https://img.shields.io/github/stars/felipegodoycc/mcp-proxmox-secure?style=social)](https://github.com/felipegodoycc/mcp-proxmox-secure/stargazers)
+
+**English** · [Español](README.es.md)
+
+</div>
 
 An [MCP](https://modelcontextprotocol.io) server that lets Claude and other AI assistants **look inside your Proxmox VE guests and fix what runs there**: read logs, service status, containers and pending updates on their own, and restart services, upgrade packages or run commands **only after you approve the exact action in Telegram**, with a snapshot taken first.
 
@@ -52,115 +67,137 @@ Output from read tools goes through best-effort secret masking (passwords, token
 
 ## Requirements
 
-- Proxmox VE 9 (the read role uses `VM.GuestAgent.Audit`, added in PVE 9). Written against the PVE 9 API; early release, so test it on a non-critical guest first.
-- A small LXC or VM for the server, with Python 3.11+ and `openssh-client`.
+- Proxmox VE 9 (the read role uses `VM.GuestAgent.Audit`, added in PVE 9). Early release: try it on a non-critical guest first.
 - Debian or Ubuntu guests for the SSH tools (`apt` for the update tools). Other guests still get the Proxmox API tools.
-- A Telegram bot (from [@BotFather](https://t.me/BotFather)) and your Telegram user id.
+- VMs need the QEMU guest agent installed and enabled for the installer to reach them (LXC need nothing).
+- A Telegram bot (from [@BotFather](https://t.me/BotFather)), the chat id where approvals are posted and your Telegram user id. To find both ids, send a message to your bot and open `https://api.telegram.org/bot<token>/getUpdates`.
 
-## Setup
+## Quick start: install on a Proxmox node (recommended)
 
-### 1. Proxmox API tokens
-
-On any node, as root:
+On any node of the cluster, as root:
 
 ```bash
-./pve/setup-pve-token.sh
+git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-secure
+/root/mcp-proxmox-secure/pve/install.sh
 ```
 
-This creates `mcp@pve` with two privilege-separated tokens that expire after 180 days:
+The installer:
 
-- `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` and `SDN.Audit` on `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot` and `VM.Snapshot.Rollback` on `/vms`.
+1. creates the `mcp@pve` user, the two API tokens and the SSH identities;
+2. lists the cluster's running guests and lets you pick which ones to pair, and which of them may receive approved changes (the others stay read-only);
+3. sets up each guest from the node, on whichever node it runs: LXC through `pct exec`, VMs through the QEMU guest agent. It reads each guest's SSH host key from inside the guest, so there is no trust-on-first-use;
+4. writes `/etc/mcp-proxmox-secure/config.toml`, asks for the Telegram bot token, chat id and your user id;
+5. installs the server in a virtualenv (`/opt/mcp-proxmox-secure`), runs it as an unprivileged system user under a sandboxed systemd unit, and prints the command to add it to Claude Code.
 
-Neither token has `Sys.Modify` or console access. On older PVE versions, `node_updates` may need `Sys.Modify`. In that case it fails, and the rest keeps working.
+Run it again to pair more guests: keys, tokens and your config edits are kept. It also takes flags for unattended use (`--guests 103,105 --ops-guests 105 --yes`); see `--help`.
 
-### 2. The server
+### Why on a node
 
-Run **one** instance per Telegram bot: two servers polling the same bot steal each other's button presses. Pick one of three ways to run it. All of them read the same `config.toml`.
+- **No extra guest to maintain**, and no circular dependency: the tool you use to debug guests does not live in one of them.
+- **One command sets up both sides.** The node already reaches every guest (`pct`, guest agent, the cluster's root SSH between nodes), so nothing has to be copied by hand.
+- **It keeps working when guests fail**, which is exactly when you need it.
 
-#### Option A: Docker Compose
+### What it costs you (read this)
 
-Prepare `/etc/mcp-proxmox-secure` on the Docker host as in option C (config, `secrets/`, `ssh/`, CA), but give the SSH private keys to the container's user: `chown 10001 ssh/mcp-read ssh/mcp-ops && chmod 600 ssh/mcp-read ssh/mcp-ops`. Then:
+- **It adds software to the hypervisor.** The server is a Python process listening on port 8765 of the node. It runs as an unprivileged user with systemd sandboxing, but a remote code execution bug in it plus a local privilege escalation would give an attacker the node, and through the cluster's root SSH, the whole cluster. In a dedicated LXC the same bug stays inside the container. Keep the port on your LAN or VPN, never on the internet.
+- **The ops key lives on the hypervisor.** It is root on every guest you allowed changes on. Anyone who reads it can use it without Telegram.
+- **It is not highly available.** If that node goes down, the MCP goes down with it. Run the installer on another node to move it (only one instance per Telegram bot).
+- **Proxmox upgrades and support.** The only system package it may install is `python3-venv`; everything else stays in `/opt/mcp-proxmox-secure`. Do not run it in Docker on the node: Proxmox [recommends](https://pve.proxmox.com/pve-docs/chapter-pct.html) running application containers inside a VM.
+
+If that trade-off is not for you, run the server elsewhere (below). The installer still does the Proxmox and guest side for you.
+
+## Other ways to run the server
+
+Run **one** instance per Telegram bot: two servers polling the same bot steal each other's button presses.
+
+### Step 1, on a node: prepare the cluster and the guests
 
 ```bash
+git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-secure
+/root/mcp-proxmox-secure/pve/install.sh --server none --mcp-ip <IP of the machine that will run the server>
+```
+
+This does everything except installing the server, and leaves the configuration in `/root/mcp-proxmox-secure-config`. `--mcp-ip` matters: each guest only accepts the MCP keys from that address.
+
+### Step 2, manual: finish the configuration
+
+In `/root/mcp-proxmox-secure-config`:
+
+1. Edit `[telegram]` in `config.toml` (`chat_id`, `approver_ids`) and write the bot token, alone on one line, to `secrets/telegram-bot-token`.
+2. Copy the directory to the server machine as `/etc/mcp-proxmox-secure` (the paths in `config.toml` point there): `scp -r /root/mcp-proxmox-secure-config root@<server>:/etc/mcp-proxmox-secure`.
+3. On the server machine, create a client token and paste the line it prints under `[clients]`: `mcp-proxmox-secure new-client-token claude-code` (with Docker: `docker compose run --rm mcp-proxmox-secure new-client-token claude-code`).
+
+### Step 3a: Docker Compose
+
+The container runs as uid 10001, with a read-only filesystem and no capabilities. It needs to read the config and own its SSH keys:
+
+```bash
+chown -R root:10001 /etc/mcp-proxmox-secure
+find /etc/mcp-proxmox-secure -type d -exec chmod 0750 {} + && find /etc/mcp-proxmox-secure -type f -exec chmod 0640 {} +
+chown 10001 /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
+chmod 0600 /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
+
 git clone https://github.com/felipegodoycc/mcp-proxmox-secure && cd mcp-proxmox-secure
 docker compose up -d --build
-docker compose run --rm mcp-proxmox-secure new-client-token claude-code
 ```
 
-The container runs as an unprivileged user with a read-only filesystem and no capabilities. State and the audit log live in named volumes.
+State and the audit log live in named volumes.
 
-#### Option B: a local process
+### Step 3b: a local process
 
-On any Linux or macOS machine with Python 3.11+ and OpenSSH, without installing anything system-wide:
+On Linux or macOS with Python 3.11+ and OpenSSH, nothing installed system-wide. Keep the config directory wherever you like, but then fix the paths in `config.toml` to match, and point `audit_log` and `state_db` to paths your user can write. The SSH private keys must be owned by your user with mode 0600.
 
 ```bash
 uvx --from git+https://github.com/felipegodoycc/mcp-proxmox-secure mcp-proxmox-secure serve --config ./config.toml
 ```
 
-Point `audit_log` and `state_db` in the config to paths your user can write, and set `host = "127.0.0.1"` if only this machine's clients use it.
+Set `host = "127.0.0.1"` in `[server]` if only this machine's clients use it.
 
-#### Option C: systemd in a dedicated LXC (recommended for always-on use)
+### Step 3c: systemd in a dedicated LXC
 
-In the LXC that will run it:
+The most isolated option for always-on use:
 
 ```bash
 apt install -y python3-venv openssh-client
 python3 -m venv /opt/mcp-proxmox-secure
 /opt/mcp-proxmox-secure/bin/pip install git+https://github.com/felipegodoycc/mcp-proxmox-secure
-useradd --system --home-dir /var/lib/mcp-proxmox-secure mcp-proxmox-secure
-install -d -m 0750 -g mcp-proxmox-secure /etc/mcp-proxmox-secure /etc/mcp-proxmox-secure/secrets /etc/mcp-proxmox-secure/ssh
-
-# SSH identities used to reach the guests
-ssh-keygen -t ed25519 -N '' -C mcp-read -f /etc/mcp-proxmox-secure/ssh/mcp-read
-ssh-keygen -t ed25519 -N '' -C mcp-ops  -f /etc/mcp-proxmox-secure/ssh/mcp-ops
-
-# Secrets: one line each, mode 0640 root:mcp-proxmox-secure
-#   secrets/pve-read-token      mcp@pve!read=<secret>
-#   secrets/pve-ops-token       mcp@pve!ops=<secret>
-#   secrets/telegram-bot-token  <bot token>
-cp /etc/pve/pve-root-ca.pem /etc/mcp-proxmox-secure/   # copy it from a node
-chgrp -R mcp-proxmox-secure /etc/mcp-proxmox-secure && chmod 0640 /etc/mcp-proxmox-secure/secrets/*
-# ssh refuses private keys that others can read: owned by the service user, 0600
-chown mcp-proxmox-secure /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops && chmod 0600 /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
-
-cp config.example.toml /etc/mcp-proxmox-secure/config.toml   # then edit it
-/opt/mcp-proxmox-secure/bin/mcp-proxmox-secure new-client-token claude-code   # add the printed line to [clients]
-
-cp deploy/mcp-proxmox-secure.service /etc/systemd/system/
+useradd --system --home-dir /var/lib/mcp-proxmox-secure --shell /usr/sbin/nologin mcp-proxmox-secure
+chown -R root:mcp-proxmox-secure /etc/mcp-proxmox-secure
+find /etc/mcp-proxmox-secure -type d -exec chmod 0750 {} + && find /etc/mcp-proxmox-secure -type f -exec chmod 0640 {} +
+chown mcp-proxmox-secure /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
+chmod 0600 /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
+curl -fsSLo /etc/systemd/system/mcp-proxmox-secure.service \
+  https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/deploy/mcp-proxmox-secure.service
 systemctl daemon-reload && systemctl enable --now mcp-proxmox-secure
 ```
 
-To find your Telegram user id and the chat id, send a message to your bot and open `https://api.telegram.org/bot<token>/getUpdates`.
+### Without the installer
 
-### 3. Each guest
+Everything the installer does can be done by hand: `pve/setup-pve-token.sh` creates the user and tokens (it prints the secrets; save each as `mcp@pve!read=<secret>` in `secrets/pve-read-token` and `secrets/pve-ops-token`), `ssh-keygen -t ed25519` creates `ssh/mcp-read` and `ssh/mcp-ops`, `/etc/pve/pve-root-ca.pem` is the CA, and in each guest you run `guest/install-guest.sh --from <server-ip> --read-key "<mcp-read.pub>" [--ops-key "<mcp-ops.pub>"]`, then add it to `[guests]` and its host key to `ssh/known_hosts`. Start from `config.example.toml`.
 
-Copy the `guest/` folder to the guest (for an LXC, `pct push` from the node works) and run, as root:
+## Proxmox permissions
 
-```bash
-./install-guest.sh --from <mcp-server-ip> \
-  --read-key "$(cat mcp-read.pub)" \
-  --ops-key  "$(cat mcp-ops.pub)"    # leave out for read-only guests
-```
+`mcp@pve` gets two privilege-separated tokens that expire after 180 days:
 
-Then add the guest to `[guests]` in `config.toml`. Pin its host key on the server:
+- `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` and `SDN.Audit` on `/`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot` and `VM.Snapshot.Rollback` on `/vms`.
 
-```bash
-ssh-keyscan <guest-ip> >> /etc/mcp-proxmox-secure/ssh/known_hosts
-```
+Neither has `Sys.Modify` or console access.
 
-To let the assistant read a log file, add its absolute path to `/etc/mcp-guest/logs.allow` on that guest.
+## Inside each guest
 
-### 4. Connect a client
+To let the assistant read a log file, add its absolute path to `/etc/mcp-guest/logs.allow` on that guest. To make a guest read-only later, run the installer again for that guest without marking it for changes: its ops key is revoked.
+
+## Connect a client
 
 Claude Code:
 
 ```bash
-claude mcp add --transport http proxmox https://<mcp-server>:8765/mcp \
+claude mcp add --transport http proxmox http://<mcp-server>:8765/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
-Any client that speaks Streamable HTTP and can send a bearer token works the same way.
+Use `https://` once you set `tls_cert` and `tls_key`. Any client that speaks Streamable HTTP and can send a bearer token works the same way.
 
 ## Exposure
 
@@ -171,7 +208,7 @@ Keep the server on your LAN or a VPN such as Tailscale, and enable TLS (`tls_cer
 Read [SECURITY.md](SECURITY.md) before you deploy. In short:
 
 - The guest, not the server, decides what the read key may do.
-- The ops key is root on every guest that has it, and it lives on the server. Anyone who takes over the server can use it **without** Telegram. Treat the server like a jump host: a dedicated, minimal, patched LXC.
+- The ops key is root on every guest that has it, and it lives on the server. Anyone who takes over the server can use it **without** Telegram. Treat the machine that runs it like a jump host: minimal, patched, not exposed.
 - The reason shown in Telegram is written by the model. Judge the command, not the story.
 
 ## Roadmap
@@ -186,7 +223,7 @@ Read [SECURITY.md](SECURITY.md) before you deploy. In short:
 uv sync
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
-shellcheck guest/* pve/*.sh
+shellcheck guest/* pve/*.sh   # pve/install.sh is tested with stubbed Proxmox commands in tests/
 ```
 
 ## License
