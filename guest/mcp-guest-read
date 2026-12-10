@@ -1,0 +1,89 @@
+#!/bin/bash
+# Read-only command dispatcher for mcp-proxmox-secure, installed on each guest.
+#
+# The mcp-read SSH key is pinned to this script through authorized_keys:
+#   command="sudo -n /usr/local/sbin/mcp-guest-read \"$SSH_ORIGINAL_COMMAND\"",restrict,from="<mcp-ip>"
+# so the key can run nothing else. The request is one string of words; it is
+# split without glob or shell evaluation and checked against a fixed list of
+# verbs. Anything else is refused.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+LOGS_ALLOW=${MCP_GUEST_LOGS_ALLOW:-/etc/mcp-guest/logs.allow}
+MAX_LINES=2000
+
+die() { echo "mcp-guest-read: $*" >&2; exit 2; }
+run() {
+	if [[ ${MCP_GUEST_DRY_RUN:-} == 1 ]]; then printf '%q ' "$@"; echo; else "$@"; fi
+}
+nargs() { [[ ${#a[@]} -eq $1 ]] || die "usage: ${a[0]} takes $(($1 - 1)) argument(s)"; }
+lines() { if ! [[ $1 =~ ^[0-9]{1,4}$ ]] || (($1 < 1 || $1 > MAX_LINES)); then die "lines must be 1-$MAX_LINES"; fi; }
+unit() { [[ $1 =~ ^[A-Za-z0-9@_.:][A-Za-z0-9@_.:-]{0,127}$ ]] || die "invalid unit name"; }
+container() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "invalid container name"; }
+
+request=${1:-}
+[[ ${#request} -le 512 ]] || die "request too long"
+read -r -a a <<<"$request"
+[[ ${#a[@]} -ge 1 ]] || die "empty request"
+logger -t mcp-guest-read -- "$request" 2>/dev/null || true
+
+case ${a[0]} in
+units)
+	nargs 1
+	run systemctl list-units --type=service --all --no-pager --no-legend
+	;;
+status)
+	nargs 2; unit "${a[1]}"
+	run systemctl status --no-pager --lines=0 -- "${a[1]}" || true
+	;;
+journal) # journal <unit|-> <lines> <priority|->
+	nargs 4; lines "${a[2]}"
+	args=(journalctl --no-pager -o short-iso -n "${a[2]}")
+	if [[ ${a[1]} != - ]]; then unit "${a[1]}"; args+=(-u "${a[1]}"); fi
+	if [[ ${a[3]} != - ]]; then
+		[[ ${a[3]} =~ ^(emerg|alert|crit|err|warning|notice|info|debug)$ ]] || die "invalid priority"
+		args+=(-p "${a[3]}")
+	fi
+	run "${args[@]}"
+	;;
+docker-ps)
+	nargs 1
+	command -v docker >/dev/null || die "docker is not installed on this guest"
+	run docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+	;;
+docker-logs) # docker-logs <container> <lines>
+	nargs 3; container "${a[1]}"; lines "${a[2]}"
+	command -v docker >/dev/null || die "docker is not installed on this guest"
+	run docker logs --timestamps --tail "${a[2]}" -- "${a[1]}" 2>&1
+	;;
+resources)
+	nargs 1
+	run uptime
+	run free -m
+	run df -hT -x tmpfs -x devtmpfs -x overlay
+	;;
+ports)
+	nargs 1
+	run ss -tulpn
+	;;
+processes)
+	nargs 1
+	run ps -eo pid,user,%cpu,%mem,etime,comm --sort=-%cpu | head -n 30 || true # head closes the pipe early
+	;;
+updates)
+	nargs 1
+	command -v apt >/dev/null || die "only apt-based guests are supported"
+	# Package lists are as fresh as the guest's last apt update; this never refreshes them.
+	run stat -c 'package lists updated: %y' /var/lib/apt/lists
+	run apt list --upgradable 2>/dev/null
+	;;
+log) # log <absolute path listed in logs.allow> <lines>
+	nargs 3; lines "${a[2]}"
+	[[ ${a[1]} =~ ^/[A-Za-z0-9_./-]+$ && ${a[1]} != *..* ]] || die "invalid path"
+	if ! [[ -f $LOGS_ALLOW ]] || ! grep -Fxq -- "${a[1]}" "$LOGS_ALLOW"; then die "path is not in $LOGS_ALLOW"; fi
+	run tail -n "${a[2]}" -- "${a[1]}"
+	;;
+*)
+	die "unknown verb '${a[0]}'"
+	;;
+esac

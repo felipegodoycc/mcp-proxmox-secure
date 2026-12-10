@@ -1,0 +1,485 @@
+"""MCP tools for operating Proxmox VE guests.
+
+Levels:
+  0 read     - cluster state and fixed diagnostics inside guests; no approval.
+  1 low      - start a stopped guest, take a snapshot; no approval, audited.
+  2 impact   - restart services or containers, upgrade packages, run a command,
+               shut down, reboot or roll back a guest. These only queue the
+               action; it runs after a person approves it in Telegram, and
+               SSH actions take a snapshot first.
+Nothing here deletes guests, disks or storage, or changes firewall,
+permissions or cluster networking.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import re
+import shlex
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from starlette.applications import Starlette
+from starlette.routing import Mount
+
+from . import approvals
+from .approvals import Action, Store, Telegram
+from .config import Config
+from .pve import PVE, PVEError
+from .redact import redact
+from .ssh import SSH
+
+log = logging.getLogger(__name__)
+
+READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+LOW = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+IMPACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+
+UNIT = re.compile(r"^[A-Za-z0-9@_.:][A-Za-z0-9@_.:-]{0,127}$")
+CONTAINER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+SNAPSHOT = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,39}$")
+AUTO_SNAPSHOT_PREFIX = "mcpauto-"
+
+Lines = Annotated[int, Field(ge=1, le=2000, description="How many lines, newest last (1-2000).")]
+Reason = Annotated[str, Field(min_length=5, max_length=500, description="Why this is needed; shown to the approver.")]
+Vmid = Annotated[int, Field(ge=100, le=999_999_999, description="Guest VMID.")]
+
+INSTRUCTIONS = """\
+Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
+Read tools run immediately. Tools that change something (restarts, upgrades,
+commands, power, rollback) do not run immediately: they return an action id and
+wait for a human to approve them in Telegram. Check the outcome with
+action_status. Never try to work around an approval or a refusal. Prefer
+reading logs and status before proposing a change, and explain the reason
+clearly: the approver sees it. Do not read secrets or configuration files with
+credentials unless the user asked for it; that requires guest_run_command."""
+
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def client_for(authorization: str | None, clients: dict[str, str]) -> str | None:
+    """Map an 'Authorization: Bearer <token>' header to the client name, comparing digests in constant time."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    digest = token_digest(authorization[7:].strip())
+    match = None
+    for name, expected in clients.items():
+        if hmac.compare_digest(digest, expected):
+            match = name
+    return match
+
+
+class BearerAuth:
+    """ASGI middleware: every HTTP request needs a known bearer token."""
+
+    def __init__(self, app: Any, clients: dict[str, str]) -> None:
+        self.app, self.clients = app, clients
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            headers = dict(scope["headers"])
+            if client_for(headers.get(b"authorization", b"").decode(errors="replace"), self.clients) is None:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": b'{"error":"invalid or missing bearer token"}'})
+                return
+        await self.app(scope, receive, send)
+
+
+class Audit:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=True)
+        self._path = path
+
+    def write(self, **event: Any) -> None:
+        event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **event}
+        with self._path.open("a") as f:
+            f.write(json.dumps(event, default=str) + "\n")
+
+
+class Ops:
+    """Shared state and the logic behind the tools."""
+
+    def __init__(self, cfg: Config, pve: PVE, ssh: SSH, store: Store, telegram: Telegram, audit: Audit) -> None:
+        self.cfg, self.pve, self.ssh, self.store, self.tg, self.audit = cfg, pve, ssh, store, telegram, audit
+
+    def client(self, ctx: Context) -> str:
+        return client_for((ctx.headers or {}).get("authorization"), self.cfg.clients) or "unknown"
+
+    def host(self, vmid: int) -> str:
+        g = self.cfg.guests.get(vmid)
+        if g is None or not g.host:
+            raise ToolError(f"guest {vmid} has no SSH host in the server config; only PVE API tools work for it")
+        return g.host
+
+    async def read(self, ctx: Context, tool: str, vmid: int, *words: str) -> str:
+        try:
+            res = await self.ssh.read(self.host(vmid), *words)
+        except ValueError as e:
+            raise ToolError(str(e)) from e
+        self.audit.write(client=self.client(ctx), tool=tool, level=0, vmid=vmid, args=words, exit=res.exit_code)
+        text = redact(res.output)
+        if res.exit_code == 255:
+            raise ToolError(f"SSH to guest {vmid} failed: {text.strip()}")
+        if res.exit_code == 2 and "mcp-guest-read:" in text:
+            raise ToolError(text.strip())
+        return text if res.exit_code == 0 else f"[exit code {res.exit_code}]\n{text}"
+
+    async def run_task(self, upid: str) -> str:
+        status = await self.pve.wait_task(upid)
+        return f"task {upid}: {status.get('exitstatus')}"
+
+    async def request(self, ctx: Context, tool: str, vmid: int, kind: str, params: dict[str, Any], reason: str,
+                      what: str) -> str:  # fmt: skip
+        """Queue a level-2 action and ask for approval in Telegram."""
+        try:
+            g = await self.pve.guest(vmid)
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        snapshot = kind == "ssh" and self.cfg.guests[vmid].snapshot_before_changes
+        ttl = self.cfg.approval_ttl_minutes
+        client = self.client(ctx)
+        summary = "\n".join([
+            "mcp-proxmox-secure: approval needed",
+            f"Guest: {vmid} ({g.get('name', '?')}, {g['type']} on {g['node']}, {g.get('status')})",
+            f"Action: {what}",
+            f"Snapshot first: {'yes' if snapshot else 'no'}",
+            f"Reason given by the model (unverified): {reason}",
+            f"Client: {client}",
+            f"Expires in {ttl} min",
+        ])  # fmt: skip
+        a = self.store.add(client, kind, vmid, params, reason, summary, ttl * 60)
+        self.audit.write(client=client, tool=tool, level=2, vmid=vmid, action_id=a.id, outcome="requested",
+                         params=params, reason=reason)  # fmt: skip
+        try:
+            await self.tg.ask(a)
+        except Exception as e:
+            self.store.finish(a.id, approvals.FAILED, f"could not send the approval request: {e}", approvals.PENDING)
+            raise ToolError(f"could not send the approval request to Telegram: {e}") from e
+        return (
+            f"Action {a.id} is waiting for human approval in Telegram (expires in {ttl} min). "
+            f"Nothing has run yet. Call action_status with this id to see the outcome."
+        )
+
+    async def decide(self, action_id: str, approved: bool, approver: str) -> None:
+        """Called by the Telegram poller for a valid button press."""
+        a = self.store.get(action_id)
+        if a is None or a.status != approvals.PENDING:
+            await self.tg.notify(f"Action {action_id}: nothing to do ({a.status if a else 'unknown id'}).")
+            return
+        if not approved:
+            if self.store.finish(a.id, approvals.REJECTED, "rejected by the approver", approvals.PENDING, approver):
+                self.audit.write(tool="approval", action_id=a.id, outcome="rejected", approver=approver)
+                await self.tg.notify(f"Action {a.id} rejected.")
+            return
+        if not self.store.claim(a.id, approver):
+            await self.tg.notify(f"Action {a.id} was already handled or has expired.")
+            return
+        self.audit.write(tool="approval", action_id=a.id, outcome="approved", approver=approver)
+        await self.tg.notify(f"Action {a.id} approved, running.")
+        try:
+            result = await self.execute(a)
+            ok = not result.startswith("FAILED")
+        except Exception as e:
+            log.exception("action %s failed", a.id)
+            result, ok = f"FAILED: {e}", False
+        status = approvals.DONE if ok else approvals.FAILED
+        self.store.finish(a.id, status, result, approvals.RUNNING)
+        self.audit.write(tool="execute", action_id=a.id, vmid=a.vmid, outcome=status, result=result[-2000:])
+        await self.tg.notify(f"Action {a.id} {status}.\n{result[-3000:]}")
+
+    async def execute(self, a: Action) -> str:
+        path = await self.pve.guest_path(a.vmid)
+        if a.kind == "power":
+            return await self.run_task(await self.pve.post(f"{path}/status/{a.params['action']}"))
+        if a.kind == "rollback":
+            return await self.run_task(await self.pve.post(f"{path}/snapshot/{a.params['snapshot']}/rollback"))
+        if a.kind != "ssh":
+            raise ValueError(f"unknown action kind {a.kind}")
+        lines = []
+        if self.cfg.guests[a.vmid].snapshot_before_changes:
+            name = AUTO_SNAPSHOT_PREFIX + a.id
+            upid = await self.pve.post(f"{path}/snapshot", snapname=name, description=f"before action {a.id}")
+            status = await self.pve.wait_task(upid)
+            if status.get("exitstatus") != "OK":
+                return f"FAILED: snapshot {name} failed ({status.get('exitstatus')}); the command did not run"
+            lines.append(f"snapshot {name} taken")
+        res = await self.ssh.ops(self.host(a.vmid), a.params["command"])
+        lines.append(f"exit code {res.exit_code}")
+        lines.append(redact(res.output))
+        text = "\n".join(lines)
+        return text if res.exit_code == 0 else f"FAILED: {text}"
+
+    async def prune_snapshots(self) -> None:
+        """Hourly: delete this server's own automatic snapshots older than the retention period."""
+        while True:
+            cutoff = time.time() - self.cfg.snapshot_retention_days * 86400
+            for vmid in self.cfg.guests:
+                try:
+                    path = await self.pve.guest_path(vmid)
+                    for s in await self.pve.get(f"{path}/snapshot"):
+                        name = s.get("name", "")
+                        if name.startswith(AUTO_SNAPSHOT_PREFIX) and s.get("snaptime", cutoff) < cutoff:
+                            await self.run_task(await self.pve.delete(f"{path}/snapshot/{name}"))
+                            self.audit.write(tool="prune_snapshots", vmid=vmid, snapshot=name, outcome="deleted")
+                except Exception as e:
+                    log.warning("snapshot pruning for %s failed: %s", vmid, e)
+            await asyncio.sleep(3600)
+
+
+def build(ops: Ops) -> MCPServer:
+    mcp = MCPServer("mcp-proxmox-secure", instructions=INSTRUCTIONS)
+    pve = ops.pve
+
+    def dump(data: Any) -> str:
+        return redact(json.dumps(data, indent=1, default=str))
+
+    async def api(ctx: Context, tool: str, coro: Any) -> Any:
+        try:
+            data = await coro
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        ops.audit.write(client=ops.client(ctx), tool=tool, level=0)
+        return data
+
+    # ---- level 0: cluster (Proxmox API, read token) ----
+
+    @mcp.tool(annotations=READ)
+    async def cluster_status(ctx: Context) -> str:
+        """Cluster membership, quorum (nodes and QDevice votes) and the HA manager's view of every resource."""
+        status = await api(ctx, "cluster_status", pve.get("/cluster/status"))
+        ha = await api(ctx, "cluster_status", pve.get("/cluster/ha/status/current"))
+        return dump({"cluster": status, "ha": ha})
+
+    @mcp.tool(annotations=READ)
+    async def list_guests(ctx: Context) -> str:
+        """All VMs and LXC containers with node, status, CPU, memory, uptime and HA state."""
+        keys = ("vmid", "name", "type", "node", "status", "hastate", "cpu", "maxcpu", "mem", "maxmem", "uptime", "tags")
+        rows = await api(ctx, "list_guests", pve.get("/cluster/resources", type="vm"))
+        return dump([{k: r.get(k) for k in keys if k in r} for r in sorted(rows, key=lambda r: r["vmid"])])
+
+    @mcp.tool(annotations=READ)
+    async def replication_status(ctx: Context) -> str:
+        """Storage replication jobs on every node: last sync, duration, fail count and last error."""
+        out = {}
+        for n in await api(ctx, "replication_status", pve.get("/nodes")):
+            out[n["node"]] = await api(ctx, "replication_status", pve.get(f"/nodes/{n['node']}/replication"))
+        return dump(out)
+
+    @mcp.tool(annotations=READ)
+    async def recent_tasks(
+        ctx: Context,
+        limit: Annotated[int, Field(ge=1, le=200)] = 30,
+        errors_only: bool = False,
+        vmid: Vmid | None = None,
+    ) -> str:
+        """Recent cluster tasks (migrations, backups, starts, HA actions...), newest first. Use task_log for details."""
+        tasks = await api(ctx, "recent_tasks", pve.get("/cluster/tasks"))
+        if errors_only:
+            tasks = [t for t in tasks if t.get("status") not in (None, "OK")]
+        if vmid is not None:
+            tasks = [t for t in tasks if str(t.get("id")) == str(vmid)]
+        return dump(tasks[:limit])
+
+    @mcp.tool(annotations=READ)
+    async def task_log(ctx: Context, upid: Annotated[str, Field(pattern=r"^UPID:[A-Za-z0-9_.:@!-]+$")],
+                       lines: Lines = 200) -> str:  # fmt: skip
+        """Log lines of one task, by its UPID (from recent_tasks)."""
+        node = upid.split(":")[1]
+        rows = await api(ctx, "task_log", pve.get(f"/nodes/{node}/tasks/{quote(upid, safe='')}/log", limit=lines))
+        return redact("\n".join(r.get("t", "") for r in rows))
+
+    @mcp.tool(annotations=READ)
+    async def node_journal(ctx: Context, node: Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,63}$")],
+                           lines: Lines = 200) -> str:  # fmt: skip
+        """The newest journal lines of a Proxmox node (host system log)."""
+        rows = await api(ctx, "node_journal", pve.get(f"/nodes/{node}/journal", lastentries=lines))
+        return redact("\n".join(rows))
+
+    @mcp.tool(annotations=READ)
+    async def node_updates(ctx: Context, node: Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,63}$")]) -> str:
+        """Packages with pending updates on a Proxmox node, as of its last daily package list refresh."""
+        rows = await api(ctx, "node_updates", pve.get(f"/nodes/{node}/apt/update"))
+        keys = ("Package", "OldVersion", "Version", "Priority", "Origin")
+        return dump([{k: r.get(k) for k in keys} for r in rows])
+
+    @mcp.tool(annotations=READ)
+    async def guest_snapshots(ctx: Context, vmid: Vmid) -> str:
+        """Snapshots of a guest, including the automatic ones taken before approved actions."""
+        path = await api(ctx, "guest_snapshots", pve.guest_path(vmid))
+        return dump(await api(ctx, "guest_snapshots", pve.get(f"{path}/snapshot")))
+
+    # ---- level 0: inside guests (SSH, read dispatcher) ----
+
+    @mcp.tool(annotations=READ)
+    async def guest_services(ctx: Context, vmid: Vmid, unit: str | None = None) -> str:
+        """Inside a guest: all systemd services, or the status of one unit (e.g. 'n8n.service')."""
+        if unit is None:
+            return await ops.read(ctx, "guest_services", vmid, "units")
+        return await ops.read(ctx, "guest_services", vmid, "status", unit)
+
+    @mcp.tool(annotations=READ)
+    async def guest_journal(
+        ctx: Context,
+        vmid: Vmid,
+        unit: str | None = None,
+        lines: Lines = 200,
+        priority: Literal["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"] | None = None,
+    ) -> str:
+        """Inside a guest: newest journal lines, optionally for one unit and at or above a priority."""
+        return await ops.read(ctx, "guest_journal", vmid, "journal", unit or "-", str(lines), priority or "-")
+
+    @mcp.tool(annotations=READ)
+    async def guest_docker(ctx: Context, vmid: Vmid, container: str | None = None, lines: Lines = 200) -> str:
+        """Inside a guest: list Docker containers, or the newest log lines of one container."""
+        if container is None:
+            return await ops.read(ctx, "guest_docker", vmid, "docker-ps")
+        return await ops.read(ctx, "guest_docker", vmid, "docker-logs", container, str(lines))
+
+    @mcp.tool(annotations=READ)
+    async def guest_resources(ctx: Context, vmid: Vmid) -> str:
+        """Inside a guest: uptime and load, memory, disk usage, listening ports and the top processes by CPU."""
+        parts = [await ops.read(ctx, "guest_resources", vmid, verb) for verb in ("resources", "ports", "processes")]
+        return "\n\n".join(parts)
+
+    @mcp.tool(annotations=READ)
+    async def guest_updates(ctx: Context, vmid: Vmid) -> str:
+        """Inside a guest: packages with pending updates (apt), as of the guest's last package list refresh."""
+        return await ops.read(ctx, "guest_updates", vmid, "updates")
+
+    @mcp.tool(annotations=READ)
+    async def guest_log(ctx: Context, vmid: Vmid, path: str, lines: Lines = 200) -> str:
+        """Inside a guest: the newest lines of a log file listed in the guest's /etc/mcp-guest/logs.allow."""
+        return await ops.read(ctx, "guest_log", vmid, "log", path, str(lines))
+
+    # ---- level 1: low impact, no approval ----
+
+    @mcp.tool(annotations=LOW)
+    async def guest_start(ctx: Context, vmid: Vmid) -> str:
+        """Start a stopped guest. Runs immediately."""
+        path = await api(ctx, "guest_start", pve.guest_path(vmid))
+        try:
+            result = await ops.run_task(await pve.post(f"{path}/status/start"))
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        ops.audit.write(client=ops.client(ctx), tool="guest_start", level=1, vmid=vmid, result=result)
+        return result
+
+    @mcp.tool(annotations=LOW)
+    async def guest_snapshot(ctx: Context, vmid: Vmid,
+                             description: Annotated[str, Field(max_length=200)] = "") -> str:  # fmt: skip
+        """Take a snapshot of a guest now (kept until someone deletes it). Runs immediately."""
+        path = await api(ctx, "guest_snapshot", pve.guest_path(vmid))
+        name = time.strftime("mcp-%Y%m%d-%H%M%S")
+        try:
+            result = await ops.run_task(await pve.post(f"{path}/snapshot", snapname=name, description=description))
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        ops.audit.write(client=ops.client(ctx), tool="guest_snapshot", level=1, vmid=vmid, snapshot=name)
+        return f"snapshot {name}: {result}"
+
+    # ---- level 2: queued until a person approves in Telegram ----
+
+    def ssh_action(ctx: Context, tool: str, vmid: int, command: str, reason: str, what: str) -> Any:
+        ops.host(vmid)  # fail now, not after approval, if the guest has no SSH host
+        return ops.request(ctx, tool, vmid, "ssh", {"command": command}, reason, what)
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_restart_service(ctx: Context, vmid: Vmid, unit: str, reason: Reason) -> str:
+        """Request a restart of one systemd unit inside a guest. Needs human approval; returns an action id."""
+        if not UNIT.match(unit):
+            raise ToolError("invalid unit name")
+        command = f"systemctl restart {shlex.quote(unit)} && systemctl status --no-pager --lines=5 {shlex.quote(unit)}"
+        return await ssh_action(ctx, "guest_restart_service", vmid, command, reason, f"run: {command}")
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_restart_container(ctx: Context, vmid: Vmid, container: str, reason: Reason) -> str:
+        """Request a restart of one Docker container inside a guest. Needs human approval; returns an action id."""
+        if not CONTAINER.match(container):
+            raise ToolError("invalid container name")
+        command = f"docker restart {shlex.quote(container)}"
+        return await ssh_action(ctx, "guest_restart_container", vmid, command, reason, f"run: {command}")
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_upgrade_packages(ctx: Context, vmid: Vmid, reason: Reason) -> str:
+        """Request apt update + full-upgrade inside a guest (keeps existing config files). Needs human approval."""
+        command = (
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update -q && "
+            "apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade && "
+            "if [ -f /var/run/reboot-required ]; then echo 'REBOOT REQUIRED'; fi"
+        )
+        return await ssh_action(ctx, "guest_upgrade_packages", vmid, command, reason, f"run: {command}")
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_run_command(
+        ctx: Context, vmid: Vmid, command: Annotated[str, Field(min_length=1, max_length=2000)], reason: Reason
+    ) -> str:
+        """Request one shell command, run as root inside a guest. The approver sees the exact text.
+
+        Use for anything the fixed tools do not cover, including reading a configuration file
+        the user asked about. Needs human approval; returns an action id.
+        """
+        return await ssh_action(ctx, "guest_run_command", vmid, command, reason, f"run as root:\n{command}")
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_power(ctx: Context, vmid: Vmid, action: Literal["shutdown", "reboot"], reason: Reason) -> str:
+        """Request a clean shutdown or reboot of a guest through Proxmox. Needs human approval."""
+        return await ops.request(ctx, "guest_power", vmid, "power", {"action": action}, reason, f"{action} the guest")
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_rollback(ctx: Context, vmid: Vmid, snapshot: str, reason: Reason) -> str:
+        """Request a rollback of a guest to one of its snapshots (see guest_snapshots). Needs human approval."""
+        if not SNAPSHOT.match(snapshot):
+            raise ToolError("invalid snapshot name")
+        return await ops.request(ctx, "guest_rollback", vmid, "rollback", {"snapshot": snapshot}, reason,
+                                 f"roll back to snapshot {snapshot} (later changes are lost)")  # fmt: skip
+
+    @mcp.tool(annotations=READ)
+    async def action_status(ctx: Context, action_id: Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]) -> str:
+        """Status and result of an action that needed approval: pending, running, done, failed, rejected, expired."""
+        a = ops.store.get(action_id)
+        if a is None:
+            raise ToolError("unknown action id")
+        return dump({"id": a.id, "status": a.status, "vmid": a.vmid, "kind": a.kind, "params": a.params,
+                     "approver": a.approver, "result": a.result})  # fmt: skip
+
+    return mcp
+
+
+def app(ops: Ops) -> BearerAuth:
+    mcp = build(ops)
+
+    @asynccontextmanager
+    async def lifespan(_: Starlette):
+        tasks = [asyncio.create_task(ops.tg.poll(ops.decide)), asyncio.create_task(ops.prune_snapshots())]
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            for t in tasks:
+                t.cancel()
+            await ops.pve.aclose()
+            await ops.tg.aclose()
+
+    inner = Starlette(routes=[Mount("/", app=mcp.streamable_http_app(host=ops.cfg.listen_host))], lifespan=lifespan)
+    return BearerAuth(inner, ops.cfg.clients)

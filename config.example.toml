@@ -1,0 +1,45 @@
+# mcp-proxmox-secure configuration. Copy to /etc/mcp-proxmox-secure/config.toml (mode 0640,
+# owned by root:mcp-proxmox-secure). Secrets live in separate 0600 files, never here.
+
+[server]
+host = "0.0.0.0"            # listen only on networks you trust (LAN, Tailscale)
+port = 8765
+# tls_cert = "/etc/mcp-proxmox-secure/tls/cert.pem"
+# tls_key = "/etc/mcp-proxmox-secure/tls/key.pem"
+audit_log = "/var/log/mcp-proxmox-secure/audit.jsonl"
+state_db = "/var/lib/mcp-proxmox-secure/state.db"
+
+# One entry per MCP client: name = sha256 of its bearer token.
+# Create them with: mcp-proxmox-secure new-client-token <name>
+[clients]
+# claude-code = "<sha256 hex>"
+# my-agent = "<sha256 hex>"
+
+[pve]
+url = "https://192.0.2.10:8006"
+ca_bundle = "/etc/mcp-proxmox-secure/pve-root-ca.pem"   # /etc/pve/pve-root-ca.pem from a node
+read_token_file = "/etc/mcp-proxmox-secure/secrets/pve-read-token"  # one line: mcp@pve!read=<secret>
+ops_token_file = "/etc/mcp-proxmox-secure/secrets/pve-ops-token"    # one line: mcp@pve!ops=<secret>
+
+[ssh]
+read_key = "/etc/mcp-proxmox-secure/ssh/mcp-read"
+ops_key = "/etc/mcp-proxmox-secure/ssh/mcp-ops"
+known_hosts = "/etc/mcp-proxmox-secure/ssh/known_hosts"
+timeout = 60                 # seconds, for read commands
+
+[telegram]
+bot_token_file = "/etc/mcp-proxmox-secure/secrets/telegram-bot-token"
+chat_id = 123456789          # the chat where approval requests are posted
+approver_ids = [123456789]   # Telegram user ids allowed to press Approve / Reject
+approval_ttl_minutes = 15
+
+[snapshots]
+retention_days = 3           # automatic "mcpauto-*" snapshots older than this are deleted
+
+# Guests reachable over SSH. Guests not listed here still work with the Proxmox API tools.
+[guests.101]
+host = "192.0.2.21"
+
+[guests.102]
+host = "192.0.2.22"
+snapshot_before_changes = false   # e.g. storage that cannot snapshot

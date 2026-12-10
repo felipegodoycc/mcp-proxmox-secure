@@ -1,0 +1,14 @@
+#!/bin/bash
+# Runs one shell command as root for mcp-proxmox-secure, installed on each guest.
+#
+# The mcp-ops SSH key is pinned to this script through authorized_keys:
+#   command="sudo -n /usr/local/sbin/mcp-guest-ops \"$SSH_ORIGINAL_COMMAND\"",restrict,from="<mcp-ip>"
+# The MCP server only uses this key after a person approved the exact command
+# in Telegram. This script is deliberately unrestricted: it is the "root with
+# approval" path. Every command is written to the guest's journal.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+command=${1:-}
+[[ -n $command ]] || { echo "mcp-guest-ops: empty command" >&2; exit 2; }
+logger -t mcp-guest-ops -- "$command" 2>/dev/null || true
+exec /bin/bash -c "$command"

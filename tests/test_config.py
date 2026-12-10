@@ -1,0 +1,27 @@
+from pathlib import Path
+
+import pytest
+
+from mcp_proxmox_secure import config
+
+EXAMPLE = Path(__file__).parent.parent / "config.example.toml"
+
+
+def test_example_config_loads(tmp_path: Path) -> None:
+    text = EXAMPLE.read_text().replace("/etc/mcp-proxmox-secure/secrets", str(tmp_path))
+    text = text.replace('# claude-code = "<sha256 hex>"', f'claude-code = "{"a" * 64}"')
+    for name in ("pve-read-token", "pve-ops-token", "telegram-bot-token"):
+        (tmp_path / name).write_text("secret\n")
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    cfg = config.load(path)
+    assert cfg.guests[102].snapshot_before_changes is False
+    assert cfg.pve_read_token == "secret"
+    assert cfg.telegram_approvers == frozenset({123456789})
+
+
+def test_clients_are_required(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(EXAMPLE.read_text())
+    with pytest.raises(ValueError, match="clients"):
+        config.load(path)

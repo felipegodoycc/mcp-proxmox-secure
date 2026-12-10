@@ -1,0 +1,166 @@
+"""Pending actions and their approval by a person in Telegram.
+
+A tool that changes something never runs it in the same call: it stores the
+exact action, sends it to Telegram with Approve and Reject buttons, and returns
+an id. Only a button press from an allowed Telegram user, in the configured
+chat, before the action expires, moves it on. The pending -> running transition
+is a single conditional UPDATE, so a replayed or doubled callback runs nothing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import secrets
+import sqlite3
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+PENDING, RUNNING, DONE, FAILED, REJECTED, EXPIRED = "pending", "running", "done", "failed", "rejected", "expired"
+
+
+@dataclass
+class Action:
+    id: str
+    created: float
+    expires: float
+    client: str
+    kind: str
+    vmid: int
+    params: dict[str, Any]
+    reason: str
+    summary: str
+    status: str
+    approver: str | None = None
+    result: str | None = None
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, created REAL, expires REAL, client TEXT,"
+            " kind TEXT, vmid INTEGER, params TEXT, reason TEXT, summary TEXT, status TEXT, approver TEXT,"
+            " result TEXT)"
+        )
+
+    def add(self, client: str, kind: str, vmid: int, params: dict[str, Any], reason: str, summary: str,
+            ttl_s: float) -> Action:  # fmt: skip
+        now = time.time()
+        a = Action(secrets.token_hex(6), now, now + ttl_s, client, kind, vmid, params, reason, summary, PENDING)
+        self._db.execute(
+            "INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+            (a.id, a.created, a.expires, a.client, a.kind, a.vmid, json.dumps(a.params), a.reason, a.summary, a.status),
+        )
+        return a
+
+    def get(self, action_id: str) -> Action | None:
+        row = self._db.execute(
+            "SELECT id, created, expires, client, kind, vmid, params, reason, summary, status, approver, result"
+            " FROM actions WHERE id = ?",
+            (action_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        a = Action(*row)
+        a.params = json.loads(row[6])
+        if a.status == PENDING and time.time() > a.expires:
+            self.finish(a.id, EXPIRED, "nobody approved it in time", from_status=PENDING)
+            a.status = EXPIRED
+        return a
+
+    def claim(self, action_id: str, approver: str) -> bool:
+        """Atomically move a live pending action to running. False if it was not pending or expired."""
+        cur = self._db.execute(
+            "UPDATE actions SET status = ?, approver = ? WHERE id = ? AND status = ? AND expires >= ?",
+            (RUNNING, approver, action_id, PENDING, time.time()),
+        )
+        return cur.rowcount == 1
+
+    def finish(self, action_id: str, status: str, result: str, from_status: str, approver: str | None = None) -> bool:
+        cur = self._db.execute(
+            "UPDATE actions SET status = ?, result = ?, approver = COALESCE(?, approver) WHERE id = ? AND status = ?",
+            (status, result, approver, action_id, from_status),
+        )
+        return cur.rowcount == 1
+
+
+class Telegram:
+    def __init__(self, token: str, chat_id: int, approvers: frozenset[int]) -> None:
+        self._api = f"https://api.telegram.org/bot{token}"
+        self._http = httpx.AsyncClient(timeout=70)
+        self.chat_id = chat_id
+        self.approvers = approvers
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def _call(self, method: str, **payload: Any) -> Any:
+        resp = await self._http.post(f"{self._api}/{method}", json=payload)
+        body = resp.json()
+        if not body.get("ok"):
+            raise RuntimeError(f"telegram {method}: {body.get('description', resp.status_code)}")
+        return body["result"]
+
+    async def ask(self, a: Action) -> None:
+        # Plain text (no parse_mode): the model-written reason cannot inject formatting or links.
+        await self._call(
+            "sendMessage",
+            chat_id=self.chat_id,
+            text=a.summary,
+            reply_markup={"inline_keyboard": [[
+                {"text": "Approve", "callback_data": f"approve:{a.id}"},
+                {"text": "Reject", "callback_data": f"reject:{a.id}"},
+            ]]},
+        )  # fmt: skip
+
+    async def notify(self, text: str) -> None:
+        await self._call("sendMessage", chat_id=self.chat_id, text=text[:4000])
+
+    async def poll(self, on_decision: Callable[[str, bool, str], Awaitable[None]]) -> None:
+        """Long-poll button presses forever and hand valid ones to on_decision(action_id, approved, approver)."""
+        offset = 0
+        while True:
+            try:
+                updates = await self._call("getUpdates", offset=offset, timeout=50, allowed_updates=["callback_query"])
+            except Exception as e:  # network blips must not kill the approval loop
+                log.warning("telegram polling failed: %s", e)
+                await asyncio.sleep(5)
+                continue
+            for u in updates:
+                offset = u["update_id"] + 1
+                q = u.get("callback_query")
+                if q:
+                    await self._handle(q, on_decision)
+
+    async def _handle(self, q: dict[str, Any], on_decision: Callable[[str, bool, str], Awaitable[None]]) -> None:
+        user = q.get("from", {})
+        chat = q.get("message", {}).get("chat", {}).get("id")
+        verb, _, action_id = str(q.get("data", "")).partition(":")
+        allowed = chat == self.chat_id and user.get("id") in self.approvers and verb in ("approve", "reject")
+        try:
+            await self._call(
+                "answerCallbackQuery",
+                callback_query_id=q["id"],
+                text="Received" if allowed else "You are not allowed to approve actions",
+            )
+        except Exception as e:
+            log.warning("answerCallbackQuery failed: %s", e)
+        if not allowed:
+            log.warning("ignored callback from user %s in chat %s", user.get("id"), chat)
+            return
+        approver = f"telegram:{user.get('id')}:{user.get('username', '')}"
+        # Run in the background so a long action does not stop other buttons from being handled.
+        task = asyncio.create_task(on_decision(action_id, verb == "approve", approver))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)

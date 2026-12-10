@@ -1,0 +1,95 @@
+"""Configuration, read from one TOML file (see config.example.toml)."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _secret(path: str) -> str:
+    value = Path(path).read_text().strip()
+    if not value:
+        raise ValueError(f"secret file {path} is empty")
+    return value
+
+
+@dataclass(frozen=True)
+class Guest:
+    vmid: int
+    host: str | None = None  # SSH address; without it only the PVE API tools work
+    snapshot_before_changes: bool = True
+
+
+@dataclass(frozen=True)
+class Config:
+    # server
+    listen_host: str
+    listen_port: int
+    tls_cert: str | None
+    tls_key: str | None
+    clients: dict[str, str]  # client name -> sha256 hex of its bearer token
+    audit_log: Path
+    state_db: Path
+    # proxmox
+    pve_url: str
+    pve_verify: str | bool
+    pve_read_token: str
+    pve_ops_token: str
+    # ssh
+    ssh_read_key: str
+    ssh_ops_key: str
+    ssh_known_hosts: str
+    ssh_timeout: int
+    # approvals
+    telegram_bot_token: str
+    telegram_chat_id: int
+    telegram_approvers: frozenset[int]
+    approval_ttl_minutes: int
+    snapshot_retention_days: int
+    guests: dict[int, Guest] = field(default_factory=dict)
+
+
+def load(path: str | Path) -> Config:
+    raw = tomllib.loads(Path(path).read_text())
+    srv, pve, ssh, tg = raw["server"], raw["pve"], raw["ssh"], raw["telegram"]
+    clients = raw.get("clients", {})
+    if not clients:
+        raise ValueError("[clients] needs at least one entry: name = sha256 of its token")
+    for name, digest in clients.items():
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"client {name}: value must be a lowercase sha256 hex digest")
+    guests = {
+        int(vmid): Guest(
+            vmid=int(vmid),
+            host=g.get("host"),
+            snapshot_before_changes=g.get("snapshot_before_changes", True),
+        )
+        for vmid, g in raw.get("guests", {}).items()
+    }
+    approvers = frozenset(int(i) for i in tg["approver_ids"])
+    if not approvers:
+        raise ValueError("telegram.approver_ids must list at least one Telegram user id")
+    return Config(
+        listen_host=srv.get("host", "127.0.0.1"),
+        listen_port=int(srv.get("port", 8765)),
+        tls_cert=srv.get("tls_cert"),
+        tls_key=srv.get("tls_key"),
+        clients=clients,
+        audit_log=Path(srv.get("audit_log", "/var/log/mcp-proxmox-secure/audit.jsonl")),
+        state_db=Path(srv.get("state_db", "/var/lib/mcp-proxmox-secure/state.db")),
+        pve_url=pve["url"].rstrip("/"),
+        pve_verify=pve.get("ca_bundle", True),
+        pve_read_token=_secret(pve["read_token_file"]),
+        pve_ops_token=_secret(pve["ops_token_file"]),
+        ssh_read_key=ssh["read_key"],
+        ssh_ops_key=ssh["ops_key"],
+        ssh_known_hosts=ssh["known_hosts"],
+        ssh_timeout=int(ssh.get("timeout", 60)),
+        telegram_bot_token=_secret(tg["bot_token_file"]),
+        telegram_chat_id=int(tg["chat_id"]),
+        telegram_approvers=approvers,
+        approval_ttl_minutes=int(tg.get("approval_ttl_minutes", 15)),
+        snapshot_retention_days=int(raw.get("snapshots", {}).get("retention_days", 3)),
+        guests=guests,
+    )
