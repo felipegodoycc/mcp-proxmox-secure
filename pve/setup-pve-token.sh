@@ -1,7 +1,8 @@
 #!/bin/bash
 # Creates the Proxmox VE user, roles and the two API tokens mcp-proxmox-secure uses.
 # Run as root on any cluster node. Prints each token secret once: store them in
-# the files your config.toml points to (mode 0600).
+# the files your config.toml points to (mode 0640). With OUT_DIR set, writes them
+# to $OUT_DIR/secrets/ instead.
 #
 #   read token: everything the read tools need. No Sys.Modify, no console.
 #   ops token:  power and snapshots on guests only (approved actions, start, snapshot).
@@ -23,7 +24,14 @@ for t in read ops; do
 		continue
 	fi
 	echo "== mcp@pve!$t (expires in $expire_days days)"
-	pveum user token add mcp@pve "$t" --privsep 1 --expire "$expire" --comment "mcp-proxmox-secure $t"
+	if [[ -n ${OUT_DIR:-} ]]; then # used by install.sh: write the secret to a file instead of printing it
+		pveum user token add mcp@pve "$t" --privsep 1 --expire "$expire" --comment "mcp-proxmox-secure $t" \
+			--output-format json | perl -MJSON::PP -0777 -ne 'print "mcp\@pve!'"$t"'=", decode_json($_)->{value}, "\n"' \
+			>"$OUT_DIR/secrets/pve-$t-token"
+		chmod 0640 "$OUT_DIR/secrets/pve-$t-token"
+	else
+		pveum user token add mcp@pve "$t" --privsep 1 --expire "$expire" --comment "mcp-proxmox-secure $t"
+	fi
 done
 pveum acl modify / -token 'mcp@pve!read' -role MCPRead
 pveum acl modify /vms -token 'mcp@pve!ops' -role MCPOps
