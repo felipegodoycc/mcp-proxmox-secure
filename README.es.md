@@ -180,7 +180,7 @@ Todo lo que hace el instalador se puede hacer a mano: `pve/setup-pve-token.sh` c
 `mcp@pve` recibe dos tokens con separación de privilegios que expiran a los 180 días:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` y `SDN.Audit` en `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) y `VM.Replicate` en `/vms`, usados solo en solicitudes aprobadas de `guest_configure`, `guest_resize_disk`, `replication_create` y `replication_run`. Cada ejecución del instalador pone estos roles al día. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) y `VM.Replicate` en `/vms`, usados solo en solicitudes aprobadas de `guest_configure`, `guest_resize_disk`, `replication_create` y `replication_run`, más `Datastore.Audit` (solo lectura) en `/storage` para `storage_content`: Proxmox solo lista los discos de un guest a un token que además tiene `VM.Config.Disk` sobre él, así que esa lectura pasa por este token. Cada ejecución del instalador pone estos roles al día. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts.
 
 Ninguno tiene `Sys.Modify` ni acceso a consola.
 

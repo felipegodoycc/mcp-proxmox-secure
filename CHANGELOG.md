@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: `storage_content` returned no guest disks, because Proxmox hides them from a token without `VM.Config.Disk` on the guest. It now reads through the ops token (still a fixed GET), which gains `Datastore.Audit` on `/storage`. Re-run the installer to apply.
 - Telegram messages use HTML formatting: target, action, the exact command in a code block, reason, snapshot, expiry and client. Pressing a button updates the same message (approved/rejected/done/failed, by whom) and the result is a reply to it. The buttons are removed once a request is decided. All untrusted text is escaped.
 - Every tool that needs approval takes a required `explanation` argument: the model says what the action will do, shown in Telegram as written by the model, unverified. The fixed tools also show the server's own text for what they do. Clients that called these tools without it get a validation error.
 - Approval messages show the client token's name and the application name the MCP client reports. Installer `--add-client NAME` creates one more named token (e.g. for Codex); README shows the Codex configuration.

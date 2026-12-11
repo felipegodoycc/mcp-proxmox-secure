@@ -444,7 +444,10 @@ def build(ops: Ops) -> MCPServer:
         Use it to find leftover volumes, e.g. an old replicated disk on the target node.
         """
         params = {"vmid": vmid} if vmid is not None else {}
-        rows = await api(ctx, "storage_content", pve.get(f"/nodes/{node}/storage/{storage}/content", **params))
+        # Proxmox hides guest disks here unless the token also has VM.Config.Disk on the guest, which only
+        # the ops token holds; this stays a fixed GET.
+        content = pve.get(f"/nodes/{node}/storage/{storage}/content", ops=True, **params)
+        rows = await api(ctx, "storage_content", content)
         keys = ("volid", "vmid", "content", "format", "size", "used", "ctime")
         return dump([{k: r.get(k) for k in keys if k in r} for r in sorted(rows, key=lambda r: r.get("volid", ""))])
 
