@@ -31,7 +31,7 @@ fi
 
 repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
-tg_token_file='' tg_chat='' tg_approver=''
+tg_token_file='' tg_chat='' tg_approver='' reconfigure='' rotate_tokens=0
 
 usage() {
 	sed -n '3,15p' "$repo/pve/install.sh" | sed 's/^# \{0,1\}//'
@@ -44,11 +44,13 @@ Options:
   --ha yes|no                with --server lxc: add the LXC to HA (default: ask)
   --replicate-to NODE|none   with --server lxc: ZFS replication of the LXC to that node (default: ask)
   --mcp-ip IP                with --server none: address the server reaches guests from
-  --guests LIST              comma-separated VMIDs to pair (default: ask)
+  --guests LIST              comma-separated VMIDs to pair, or "none" to only update (default: ask)
   --ops-guests LIST          VMIDs that also get the approval-only root user (default: ask; "none" for none)
   --telegram-token-file F    file holding the Telegram bot token (default: ask)
   --telegram-chat-id ID      chat where approval requests are posted (default: ask)
-  --telegram-approver ID     Telegram user id allowed to approve (default: ask)
+  --telegram-approver IDS    Telegram user ids allowed to approve, comma-separated (default: ask)
+  --reconfigure telegram     ask the Telegram settings again, showing the current ones
+  --rotate-tokens            replace the mcp@pve API tokens when their secrets are lost
   --out DIR                  with --server none: where to write the configuration (default /root/mcp-proxmox-secure-config)
   --yes                      do not ask for confirmation
 EOF
@@ -70,6 +72,8 @@ while (($#)); do
 	--telegram-token-file) tg_token_file=$2; shift 2 ;;
 	--telegram-chat-id) tg_chat=$2; shift 2 ;;
 	--telegram-approver) tg_approver=$2; shift 2 ;;
+	--reconfigure) reconfigure=$2; shift 2 ;;
+	--rotate-tokens) rotate_tokens=1; shift ;;
 	--guests) guests_arg=$2; shift 2 ;;
 	--ops-guests) ops_arg=$2; shift 2 ;;
 	--out) out=$2; shift 2 ;;
@@ -169,7 +173,11 @@ put_file() {
 # ---- where the server runs ----
 new_ct=0
 if [[ $server == lxc ]]; then
-	[[ -n $ct ]] || ask "VMID of the LXC for the server (an existing one, or a free VMID to create it)" ct "$(pvesh get /cluster/nextid)"
+	if [[ -z $ct ]]; then
+		ct_default=
+		for vmid in "${!g_name[@]}"; do [[ ${g_name[$vmid]} == mcp-proxmox-secure ]] && ct_default=$vmid; done
+		ask "VMID of the LXC for the server (an existing one, or a free VMID to create it)" ct "${ct_default:-$(pvesh get /cluster/nextid)}"
+	fi
 	valid ct '^[0-9]+$' "a VMID" "VMID of the LXC for the server"
 	if [[ -n ${g_type[$ct]:-} ]]; then
 		[[ ${g_type[$ct]} == lxc && ${g_status[$ct]} == running ]] || die "guest $ct must be a running LXC"
@@ -219,22 +227,26 @@ pick() { # pick <title> <default on|off> <vmids...> -> prints chosen VMIDs
 	whiptail --title "mcp-proxmox-secure" --separate-output --checklist "$title" 20 76 12 "${items[@]}" 3>&1 1>&2 2>&3
 }
 
-if [[ (-z $guests_arg || -z $ops_arg) && ! -t 0 ]]; then
+if [[ (-z $guests_arg || (-z $ops_arg && $guests_arg != none)) && ! -t 0 ]]; then
 	die "no terminal for the menu: pass the VMIDs with --guests and --ops-guests"
 fi
-if [[ -n $guests_arg ]]; then
+chosen=()
+if [[ $guests_arg == none ]]; then
+	:
+elif [[ -n $guests_arg ]]; then
 	mapfile -t chosen < <(tr ',' '\n' <<<"$guests_arg")
 else
-	mapfile -t chosen < <(pick "Guests the MCP may read (only running guests are listed)" off "${running[@]}")
+	selection=$(pick "Guests to pair now (leave all unmarked to only update; paired guests stay paired)" off "${running[@]}") || exit 1
+	[[ -z $selection ]] || mapfile -t chosen <<<"$selection"
 fi
-((${#chosen[@]})) || die "no guests chosen"
 for vmid in "${chosen[@]}"; do
 	[[ -n ${g_type[$vmid]:-} ]] || die "guest $vmid does not exist"
 	[[ ${g_status[$vmid]} == running ]] || die "guest $vmid is not running"
 	[[ $vmid != "$ct" ]] || die "guest $vmid is the MCP server's own LXC"
 done
+((${#chosen[@]})) || echo "No new guests: the configuration and the server are only updated."
 
-if [[ $ops_arg == none ]]; then
+if [[ $ops_arg == none ]] || ((${#chosen[@]} == 0)); then
 	ops=()
 elif [[ -n $ops_arg ]]; then
 	mapfile -t ops < <(tr ',' '\n' <<<"$ops_arg")
@@ -286,7 +298,6 @@ EOF
 	done
 	((${#still[@]} == 0)) || echo "  Not paired in this run (no agent answering): ${still[*]}. Run the installer again once they have it."
 	chosen=("${keep[@]}")
-	((${#chosen[@]})) || die "no guest left to pair"
 fi
 
 echo
@@ -331,8 +342,20 @@ done
 if [[ ! -s $out/secrets/pve-read-token || ! -s $out/secrets/pve-ops-token ]]; then
 	say "creating the Proxmox user, roles and API tokens"
 	OUT_DIR=$out "$repo/pve/setup-pve-token.sh"
-	[[ -s $out/secrets/pve-read-token && -s $out/secrets/pve-ops-token ]] ||
-		die "the mcp@pve tokens already exist but their secrets are not in $out/secrets; remove them (pveum user token remove mcp@pve read|ops) and run again"
+	if [[ ! -s $out/secrets/pve-read-token || ! -s $out/secrets/pve-ops-token ]]; then
+		# the tokens exist but nobody has their secrets any more (e.g. an earlier run failed halfway)
+		echo "The mcp@pve API tokens already exist, but their secrets are not in this configuration."
+		echo "Replacing them stops any other mcp-proxmox-secure server that still uses them."
+		if ((!rotate_tokens)); then
+			answer=no
+			ask "Replace the tokens now? (yes/no)" answer no
+			[[ $answer == yes ]] || die "keeping the tokens; run with --rotate-tokens, or remove them (pveum user token remove mcp@pve read|ops)"
+		fi
+		for t in read ops; do [[ -s $out/secrets/pve-$t-token ]] || pveum user token remove mcp@pve "$t"; done
+		OUT_DIR=$out "$repo/pve/setup-pve-token.sh"
+		[[ -s $out/secrets/pve-read-token && -s $out/secrets/pve-ops-token ]] || die "could not create the API tokens"
+		say "API tokens replaced"
+	fi
 fi
 cp "${PVE_ROOT_CA:-/etc/pve/pve-root-ca.pem}" "$out/pve-root-ca.pem"
 touch "$out/ssh/known_hosts"
@@ -374,7 +397,7 @@ for vmid in "${chosen[@]}"; do
 done
 
 # Merge this run's guests with earlier runs (same VMID: newest wins).
-touch "$out/guests.list"
+touch "$out/guests.list" "$out/guests.list.new"
 cat "$out/guests.list" "$out/guests.list.new" 2>/dev/null | tac | sort -s -u -k1,1n >"$out/guests.list.tmp"
 mv "$out/guests.list.tmp" "$out/guests.list" && rm -f "$out/guests.list.new"
 
@@ -400,18 +423,37 @@ if ! sed -n '/^\[clients\]/,/^\[/p' "$config" | grep -q '= "[0-9a-f]\{64\}"'; th
 	digest=$(printf '%s' "$client_token" | sha256sum | cut -d' ' -f1)
 	sed -i "/^\[clients\]/a claude-code = \"$digest\"" "$config"
 fi
-if [[ ! -s $out/secrets/telegram-bot-token ]]; then
-	token=
-	if [[ -n $tg_token_file ]]; then token=$(<"$tg_token_file"); else ask "Telegram bot token (from @BotFather; input hidden)" token secret; fi
-	[[ -z $token ]] || printf '%s\n' "$token" >"$out/secrets/telegram-bot-token"
+# Asked when missing or with --reconfigure telegram; flags always apply. 123456789 is the example's placeholder.
+[[ -z $reconfigure || $reconfigure == telegram ]] || die "--reconfigure accepts: telegram"
+cur_chat=$(sed -n 's/^chat_id = \(-\{0,1\}[0-9]*\).*/\1/p' "$config")
+cur_appr=$(sed -n 's/^approver_ids = \[\([0-9, ]*\)\].*/\1/p' "$config" | tr -d ' ')
+[[ $cur_chat != 123456789 ]] || cur_chat=
+[[ $cur_appr != 123456789 ]] || cur_appr=
+token=
+if [[ -n $tg_token_file ]]; then
+	token=$(<"$tg_token_file")
+elif [[ ! -s $out/secrets/telegram-bot-token ]]; then
+	ask "Telegram bot token (from @BotFather; input hidden)" token secret
+elif [[ $reconfigure == telegram ]]; then
+	ask "Telegram bot token (input hidden; empty keeps the current one)" token secret
 fi
-if grep -q '^chat_id = 123456789' "$config"; then
-	[[ -n $tg_chat ]] || ask "Telegram chat id for approval requests" tg_chat
-	[[ ! $tg_chat =~ ^-?[0-9]+$ ]] || sed -i "s/^chat_id = 123456789.*/chat_id = $tg_chat/" "$config"
+[[ -z $token ]] || printf '%s\n' "$token" >"$out/secrets/telegram-bot-token"
+if [[ -z $tg_chat && (-z $cur_chat || $reconfigure == telegram) ]]; then
+	tg_chat=$cur_chat
+	ask "Telegram chat id for approval requests" tg_chat "$cur_chat"
 fi
-if grep -q '^approver_ids = \[123456789\]' "$config"; then
-	[[ -n $tg_approver ]] || ask "Your Telegram user id (allowed to approve)" tg_approver
-	[[ ! $tg_approver =~ ^[0-9]+$ ]] || sed -i "s/^approver_ids = \[123456789\].*/approver_ids = [$tg_approver]/" "$config"
+if [[ -n $tg_chat ]]; then
+	valid tg_chat '^-?[0-9]+$' "a Telegram chat id (a number, negative for groups)" "Telegram chat id for approval requests"
+	sed -i "s/^chat_id = .*/chat_id = $tg_chat/" "$config"
+fi
+if [[ -z $tg_approver && (-z $cur_appr || $reconfigure == telegram) ]]; then
+	tg_approver=$cur_appr
+	ask "Telegram user ids allowed to approve, comma-separated" tg_approver "$cur_appr"
+fi
+if [[ -n $tg_approver ]]; then
+	tg_approver=${tg_approver// /}
+	valid tg_approver '^[0-9]+(,[0-9]+)*$' "Telegram user ids, comma-separated" "Telegram user ids allowed to approve"
+	sed -i "s/^approver_ids = .*/approver_ids = [${tg_approver//,/, }]/" "$config"
 fi
 
 # ---- install the server ----
