@@ -280,6 +280,23 @@ bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 
 Usa `https://` una vez que configures `tls_cert` y `tls_key`. Cualquier cliente que hable Streamable HTTP y pueda enviar un token bearer funciona igual.
 
+### n8n
+
+n8n tiene dos nodos MCP, y aquí se comportan distinto
+([documentación de n8n](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-langchain.mcpclient)):
+
+- **MCP Client Tool**, conectado a un nodo AI Agent: el modelo lee el esquema de las herramientas y
+  completa todos los argumentos, incluidos `explanation` y `reason`. No hay que hacer nada especial.
+- **MCP Client**, un paso normal del flujo sin agente: eliges la herramienta y escribes sus parámetros
+  a mano. Toda herramienta que pide aprobación exige `explanation` y `reason`, así que un flujo que no
+  los incluye falla con un error de validación (los flujos armados antes de que existieran estos
+  argumentos se rompen así). Complétalos tú. Telegram igual los marca como "escrito por el modelo, no
+  verificado", aunque aquí los escribió quien armó el flujo.
+
+> [!WARNING]
+> Con el nodo MCP Client, la explicación es texto fijo del flujo y nada verifica que coincida con los
+> parámetros. Juzga la acción y el comando del mensaje de aprobación, no la explicación.
+
 ## Mensajes de aprobación en Telegram
 
 Cada solicitud llega como un mensaje con el destino, la acción, el comando o los cambios exactos en un

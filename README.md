@@ -271,6 +271,23 @@ bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 
 Use `https://` once you set `tls_cert` and `tls_key`. Any client that speaks Streamable HTTP and can send a bearer token works the same way.
 
+### n8n
+
+n8n has two MCP nodes, and they behave differently here
+([n8n docs](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-langchain.mcpclient)):
+
+- **MCP Client Tool**, attached to an AI Agent node: the model reads the tool schemas and fills in
+  every argument, `explanation` and `reason` included. Nothing special to do.
+- **MCP Client**, a regular workflow step with no agent: you pick the tool and type its parameters
+  yourself. Every tool that needs approval requires `explanation` and `reason`, so a workflow that
+  leaves them out fails with a validation error (workflows built before these arguments existed
+  break this way). Fill them in yourself. Telegram still labels them "written by the model,
+  unverified", although here the workflow's author wrote them.
+
+> [!WARNING]
+> With the MCP Client node, the explanation is fixed text in the workflow and nothing checks that it
+> matches the parameters. Judge the action and command in the approval message, not the explanation.
+
 ## Approval messages in Telegram
 
 Each request arrives as one message with the target, the action, the exact command or changes in a
