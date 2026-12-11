@@ -402,23 +402,23 @@ install -d -m 0700 "$out" "$out/secrets" "$out/ssh"
 for k in mcp-read mcp-ops; do
 	[[ -f $out/ssh/$k ]] || ssh-keygen -q -t ed25519 -N '' -C "$k" -f "$out/ssh/$k"
 done
+# Every run: creates what is missing and brings the roles and ACLs up to date (new versions may add
+# privileges, e.g. VM.Replicate). Existing tokens are kept.
+say "Proxmox user, roles and API tokens"
+OUT_DIR=$out "$repo/pve/setup-pve-token.sh"
 if [[ ! -s $out/secrets/pve-read-token || ! -s $out/secrets/pve-ops-token ]]; then
-	say "creating the Proxmox user, roles and API tokens"
-	OUT_DIR=$out "$repo/pve/setup-pve-token.sh"
-	if [[ ! -s $out/secrets/pve-read-token || ! -s $out/secrets/pve-ops-token ]]; then
-		# the tokens exist but nobody has their secrets any more (e.g. an earlier run failed halfway)
-		echo "The mcp@pve API tokens already exist, but their secrets are not in this configuration."
-		echo "Replacing them stops any other mcp-proxmox-secure server that still uses them."
-		if ((!rotate_tokens)); then
-			answer=no
-			ask "Replace the tokens now? (yes/no)" answer no
-			[[ $answer == yes ]] || die "keeping the tokens; run with --rotate-tokens, or remove them (pveum user token remove mcp@pve read|ops)"
-		fi
-		for t in read ops; do [[ -s $out/secrets/pve-$t-token ]] || pveum user token remove mcp@pve "$t"; done
-		OUT_DIR=$out "$repo/pve/setup-pve-token.sh"
-		[[ -s $out/secrets/pve-read-token && -s $out/secrets/pve-ops-token ]] || die "could not create the API tokens"
-		say "API tokens replaced"
+	# the tokens exist but nobody has their secrets any more (e.g. an earlier run failed halfway)
+	echo "The mcp@pve API tokens already exist, but their secrets are not in this configuration."
+	echo "Replacing them stops any other mcp-proxmox-secure server that still uses them."
+	if ((!rotate_tokens)); then
+		answer=no
+		ask "Replace the tokens now? (yes/no)" answer no
+		[[ $answer == yes ]] || die "keeping the tokens; run with --rotate-tokens, or remove them (pveum user token remove mcp@pve read|ops)"
 	fi
+	for t in read ops; do [[ -s $out/secrets/pve-$t-token ]] || pveum user token remove mcp@pve "$t"; done
+	OUT_DIR=$out "$repo/pve/setup-pve-token.sh"
+	[[ -s $out/secrets/pve-read-token && -s $out/secrets/pve-ops-token ]] || die "could not create the API tokens"
+	say "API tokens replaced"
 fi
 cp "${PVE_ROOT_CA:-/etc/pve/pve-root-ca.pem}" "$out/pve-root-ca.pem"
 touch "$out/ssh/known_hosts"
@@ -589,7 +589,13 @@ lxc)
 		on_node "$node" pct exec "$ct" -- bash -c 'rm -rf /etc/mcp-proxmox-secure.new && mkdir /etc/mcp-proxmox-secure.new && tar -xz -C /etc/mcp-proxmox-secure.new && rm -rf /etc/mcp-proxmox-secure && mv /etc/mcp-proxmox-secure.new/mcp-proxmox-secure /etc/mcp-proxmox-secure && rmdir /etc/mcp-proxmox-secure.new'
 	in_guest "$ct" "/root/mcp-proxmox-secure-src/pve/install-server.sh /root/mcp-proxmox-secure-src /etc/mcp-proxmox-secure"
 	if [[ $replicate_to != none && $replicate_to != "$node" ]]; then
-		if pvesr list | grep -q "^$ct-"; then
+		if pvesr list | grep -q "^$ct-" && ((new_ct)); then
+			# a job left from an earlier guest with this VMID: its copy on the target has no snapshot in common
+			# with the new disk, so it would fail with "No common base snapshot"
+			say "WARNING: replication job $(pvesr list | awk -v p="^$ct-" '$1 ~ p {print $1}' | paste -sd' ') is left from an earlier guest $ct."
+			echo "   Remove it (pvesr delete <job>; this also deletes the old copy on the target), then create a new one:"
+			echo "   pvesr create-local-job $ct-0 $replicate_to --schedule '*/15'   (or ask the MCP: replication_create)"
+		elif pvesr list | grep -q "^$ct-"; then
 			say "replication of LXC $ct already configured"
 		elif pvesr create-local-job "$ct-0" "$replicate_to" --schedule '*/15'; then
 			say "replicating LXC $ct to $replicate_to every 15 minutes"

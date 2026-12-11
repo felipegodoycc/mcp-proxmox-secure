@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `storage_content` (read): volumes on a storage of a node, e.g. leftover replicated disks. `replication_create` and `replication_run`, after approval in Telegram: add a replication job for a guest, or run one now. The ops token gains `VM.Replicate`; every installer run now updates the roles, so re-run it to get the privilege.
+- Installer: warns instead of reporting "already configured" when a new server LXC reuses a VMID that still has a replication job from an earlier guest (the cause of "No common base snapshot"). README section on repairing that error.
 - Optional node maintenance (`--node-maintenance yes`, off by default): `node_upgrade` puts one node into HA maintenance mode, waits for its HA services to migrate, runs `apt-get dist-upgrade`, reboots if a newer kernel was installed and leaves maintenance mode, after approval in Telegram. `node_maintenance_status` reads its state and log. The approval message warns when the other nodes may lack memory for the HA guests that move, and Telegram gets the outcome when the cycle ends. It runs through `mcp-node-ops`, the only command a new root SSH key may run on the nodes.
 
 ## 0.1.0 (2026-12-11)

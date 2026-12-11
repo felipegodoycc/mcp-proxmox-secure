@@ -59,6 +59,8 @@ Reason = Annotated[str, Field(min_length=5, max_length=500, description="Why thi
 Vmid = Annotated[int, Field(ge=100, le=999_999_999, description="Guest VMID.")]
 Node = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,63}$", description="Proxmox node name.")]
 HA_SID = re.compile(r"^(ct|vm):[0-9]+$")
+Storage = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$", description="Proxmox storage id.")]
+JobId = Annotated[str, Field(pattern=r"^[1-9][0-9]{2,8}-[0-9]{1,3}$", description="Replication job id, e.g. 108-0.")]
 
 INSTRUCTIONS = """\
 Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
@@ -260,6 +262,13 @@ class Ops:
             self._watchers.add(task)
             task.add_done_callback(self._watchers.discard)
             return out
+        if a.kind == "replication_create":
+            await self.pve.post("/cluster/replication", type="local", **a.params)
+            return f"replication job {a.params['id']} created; it first runs at its schedule (or use replication_run)"
+        if a.kind == "replication_run":
+            g = await self.pve.guest(a.vmid)
+            await self.pve.post(f"/nodes/{g['node']}/replication/{a.params['id']}/schedule_now")
+            return f"replication job {a.params['id']} scheduled to run now; check replication_status"
         path = await self.pve.guest_path(a.vmid)
         if a.kind == "guest_config":
             config = await self.pve.get(f"{path}/config")
@@ -359,6 +368,17 @@ def build(ops: Ops) -> MCPServer:
         for n in await api(ctx, "replication_status", pve.get("/nodes")):
             out[n["node"]] = await api(ctx, "replication_status", pve.get(f"/nodes/{n['node']}/replication"))
         return dump(out)
+
+    @mcp.tool(annotations=READ)
+    async def storage_content(ctx: Context, node: Node, storage: Storage, vmid: Vmid | None = None) -> str:
+        """Volumes on one storage of one node (disks, subvolumes, backups, ISOs), optionally only one VMID's.
+
+        Use it to find leftover volumes, e.g. an old replicated disk on the target node.
+        """
+        params = {"vmid": vmid} if vmid is not None else {}
+        rows = await api(ctx, "storage_content", pve.get(f"/nodes/{node}/storage/{storage}/content", **params))
+        keys = ("volid", "vmid", "content", "format", "size", "used", "ctime")
+        return dump([{k: r.get(k) for k in keys if k in r} for r in sorted(rows, key=lambda r: r.get("volid", ""))])
 
     @mcp.tool(annotations=READ)
     async def recent_tasks(
@@ -562,6 +582,58 @@ def build(ops: Ops) -> MCPServer:
             reason,
             f"resize disk {disk} to {size}",
         )
+
+    @mcp.tool(annotations=IMPACT)
+    async def replication_create(
+        ctx: Context,
+        vmid: Vmid,
+        target: Node,
+        reason: Reason,
+        schedule: Annotated[str, Field(pattern=r"^[A-Za-z0-9*/,:. -]{1,64}$")] = "*/15",
+        rate: Annotated[float | None, Field(gt=0, le=10000, description="Limit in MB/s.")] = None,
+    ) -> str:
+        """Request a new storage replication job for a guest to another node (local ZFS). Needs human approval.
+
+        The first run copies the whole disk. If the target still holds a volume of this VMID from an
+        earlier guest or job (see storage_content), the job fails with "No common base snapshot":
+        that volume has to be removed on the node by a person first.
+        """
+        try:
+            g = await pve.guest(vmid)
+            jobs = await pve.get("/cluster/replication")
+            nodes = await pve.get("/cluster/status")
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        if target not in {n.get("name") for n in nodes if n.get("type") == "node"}:
+            raise ToolError(f"{target} is not a node of this cluster")
+        if target == g["node"]:
+            raise ToolError(f"guest {vmid} already runs on {target}")
+        mine = [j for j in jobs if str(j.get("guest")) == str(vmid)]
+        if any(j.get("target") == target for j in mine):
+            raise ToolError(f"guest {vmid} already has a replication job to {target}")
+        used = {str(j.get("id")) for j in mine}
+        job_id = next(f"{vmid}-{n}" for n in range(1000) if f"{vmid}-{n}" not in used)
+        params: dict[str, Any] = {"id": job_id, "target": target, "schedule": schedule}
+        if rate is not None:
+            params["rate"] = rate
+        what = f"create replication job {job_id}: {g['node']} -> {target}, schedule {schedule}" + (
+            f", max {rate} MB/s" if rate is not None else ""
+        )
+        return await ops.request(ctx, "replication_create", vmid, "replication_create", params, reason, what)
+
+    @mcp.tool(annotations=IMPACT)
+    async def replication_run(ctx: Context, job_id: JobId, reason: Reason) -> str:
+        """Request an immediate run of an existing replication job (see replication_status). Needs human approval."""
+        try:
+            jobs = await pve.get("/cluster/replication")
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        job = next((j for j in jobs if j.get("id") == job_id), None)
+        if job is None:
+            raise ToolError(f"no replication job {job_id}")
+        vmid = int(job["guest"])
+        what = f"run replication job {job_id} now (to {job.get('target')})"
+        return await ops.request(ctx, "replication_run", vmid, "replication_run", {"id": job_id}, reason, what)
 
     @mcp.tool(annotations=IMPACT)
     async def guest_power(ctx: Context, vmid: Vmid, action: Literal["shutdown", "reboot"], reason: Reason) -> str:

@@ -650,3 +650,29 @@ def test_node_maintenance_is_opt_in_and_can_be_removed(env, tmp_path):
     assert run(env, out, "--guests", "none", "--node-maintenance", "no").returncode == 0
     assert keys.read_text() == "ssh-rsa AAAAother root@nodo2\n"
     assert "nodes" not in tomllib.loads((out / "config.toml").read_text())
+
+
+def test_new_lxc_with_a_leftover_replication_job_is_warned_not_reused(env, tmp_path):
+    (tmp_path / "repl").touch()  # a job 110-0 left from an earlier guest 110
+    r = subprocess.run(
+        [
+            *[str(REPO / "pve/install.sh"), "--server", "lxc", "--ct", "110", "--yes", "--ha", "no"],
+            *["--ct-ip", "192.0.2.70/24", "--ct-gw", "192.0.2.1", "--ct-storage", "tank", "--ct-bridge", "vmbr0"],
+            *["--telegram-chat-id", "1", "--telegram-approver", "1", "--replicate-to", "nodo2", "--guests", "none"],
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "WARNING: replication job 110-0 is left from an earlier guest 110" in r.stdout
+    assert "create-local-job" not in Path(env["LOG"]).read_text()
+
+
+def test_every_run_updates_the_roles(env, tmp_path):
+    out = tmp_path / "cfg"
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert run(env, out, "--guests", "none").returncode == 0
+    roles = [line for line in Path(env["LOG"]).read_text().splitlines() if "role add MCPOps" in line]
+    assert len(roles) == 2 and all("VM.Replicate" in line for line in roles)
