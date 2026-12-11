@@ -1,5 +1,6 @@
 import json
 
+import anyio
 import httpx
 import pytest
 from conftest import TOKEN
@@ -176,3 +177,46 @@ async def test_node_maintenance_status_reads_without_approval(ops) -> None:
         res = await c.call_tool("node_maintenance_status", {"node": "node1"})
     assert not res.is_error
     assert ops.ssh.node_calls == [("192.0.2.50", "status")] and ops.tg.asked == []
+
+
+@pytest.mark.anyio
+async def test_node_cycle_outcome_reaches_telegram(ops) -> None:
+    from mcp_proxmox_secure.ssh import Result
+
+    ops.node_poll_s = 0
+    ops.ssh.node_status = [
+        Result(0, "node: node1\nstate: running 2026-12-11T00:00:00 starting\n"),
+        Result(255, "Connection refused"),  # rebooting
+        Result(0, "node: node1\nstate: completed 2026-12-11T00:09:00 upgraded and rebooted into 6.14\n"),
+    ]
+    async with Client(build(ops)) as c:
+        await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly"})
+    await ops.decide(ops.tg.asked[0].id, True, "telegram:7:felipe")
+    for _ in range(50):
+        if any("completed" in n for n in ops.tg.notes):
+            break
+        await anyio.sleep(0.01)
+    assert any(n.endswith("completed: upgraded and rebooted into 6.14") for n in ops.tg.notes)
+
+
+@pytest.mark.anyio
+async def test_node_upgrade_warns_when_memory_may_not_fit(ops) -> None:
+    gib = 1024**3
+    data = {
+        "/cluster/ha/status/current": [{"type": "service", "sid": "ct:107", "node": "node1", "state": "started"}],
+        "vm": [{"vmid": 107, "name": "n8n", "node": "node1", "status": "running", "maxmem": 6 * gib}],
+        "node": [
+            {"node": "node1", "status": "online", "maxmem": 16 * gib, "mem": 8 * gib},
+            {"node": "node2", "status": "online", "maxmem": 12 * gib, "mem": 8 * gib},
+        ],
+    }
+
+    async def get(path, **params):
+        return data.get(params.get("type", path), [])
+
+    ops.pve.get = get
+    async with Client(build(ops)) as c:
+        await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly"})
+    summary = ops.tg.asked[0].summary
+    assert "HA services that migrate away: ct:107" in summary
+    assert "WARNING, MAY NOT FIT. Memory: leaving HA guests up to 6.0 GiB, free on other nodes 4.0 GiB" in summary

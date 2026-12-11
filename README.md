@@ -198,7 +198,9 @@ With `--node-maintenance yes` the installer lets the server upgrade Proxmox node
 have migrated away, `apt-get dist-upgrade` keeping existing config files, a reboot only if a newer
 kernel was installed (and `reboot` is true), then maintenance mode off so the services come back.
 `node_maintenance_status` shows the state and log. The approval message lists the pending updates,
-the HA services that will move and the running non-HA guests that a reboot stops.
+the HA services that will move, the running non-HA guests that a reboot stops, and the memory those
+HA guests may need against what the other nodes have free (a warning, since the ZFS ARC counts as
+used). The server watches the cycle for up to three hours and posts its outcome to Telegram.
 
 - One node at a time: the node refuses to start a cycle unless the cluster is quorate, every node is
   online and no node is already in maintenance.
