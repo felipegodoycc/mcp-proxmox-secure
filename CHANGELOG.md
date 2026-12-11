@@ -1,0 +1,11 @@
+# Changelog
+
+## 0.1.0 (2026-12-11)
+
+First release.
+
+- MCP server (Streamable HTTP, bearer token per client) for Proxmox VE 9 guests.
+- Read tools that run freely: cluster, replication, tasks, node journal and updates, and inside guests services, journal, Docker, resources, pending updates and allowlisted log files, through a fixed-verb SSH dispatcher enforced by the guest.
+- Impact tools that only run after approval in Telegram: restart services or containers, upgrade packages, run a command (snapshot first), shutdown or reboot, rollback, change guest configuration (rejected if it changed since the request) and resize a disk.
+- Audit log, best-effort secret masking, automatic snapshot pruning, Proxmox API failover between nodes.
+- `pve/install.sh`: one-line installer run from any node. Creates the API tokens and SSH identities, pairs the guests you pick (LXC through `pct`, VMs through the guest agent, host keys read from inside), and runs the server in an LXC with HA and ZFS replication, on the node, or prepares the config for Docker or a local process. Re-run to add guests, update, reconfigure Telegram or resume a failed run.
