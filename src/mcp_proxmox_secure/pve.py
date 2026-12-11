@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 import time
 from typing import Any
 from urllib.parse import quote
@@ -15,9 +16,15 @@ class PVEError(Exception):
 
 
 class PVE:
-    def __init__(self, urls: list[str], read_token: str, ops_token: str, verify: str | bool = True) -> None:
+    def __init__(self, urls: list[str], read_token: str, ops_token: str, verify: str | bool | ssl.SSLContext = True) -> None:
         # one URL per cluster node: if a node is down, use the next one
         self._urls = [f"{u.rstrip('/')}/api2/json" for u in urls]
+        if isinstance(verify, str):
+            # Older Proxmox cluster CAs lack keyUsage. Python 3.13 enables
+            # X509_STRICT by default; keep certificate and hostname verification.
+            tls = ssl.create_default_context(cafile=verify)
+            tls.verify_flags &= ~ssl.VERIFY_X509_STRICT
+            verify = tls
         self._http = httpx.AsyncClient(verify=verify, timeout=httpx.Timeout(30, connect=5))
         self._read = {"Authorization": f"PVEAPIToken={read_token}"}
         self._ops = {"Authorization": f"PVEAPIToken={ops_token}"}

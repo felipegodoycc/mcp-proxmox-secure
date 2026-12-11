@@ -1,3 +1,6 @@
+import ssl
+
+import certifi
 import httpx
 import pytest
 
@@ -34,3 +37,28 @@ async def test_does_not_retry_once_the_request_was_sent():
     with pytest.raises(httpx.ReadTimeout):
         await pve.post("/nodes/x/qemu/1/status/reboot")
     assert seen == ["node1"]
+
+
+def test_configured_ca_keeps_verification_without_strict_x509(monkeypatch):
+    seen = {}
+
+    def capture_client(**kwargs):
+        seen.update(kwargs)
+        return None
+
+    monkeypatch.setattr(httpx, "AsyncClient", capture_client)
+    PVE(["https://node1:8006"], "r", "o", verify=certifi.where())
+    context = seen["verify"]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+    assert not (context.verify_flags & ssl.VERIFY_X509_STRICT)
+    assert context.cert_store_stats()["x509_ca"] > 0
+
+
+def test_default_and_disabled_verification_are_unchanged(monkeypatch):
+    seen = []
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: seen.append(kwargs["verify"]))
+    PVE(["https://node1:8006"], "r", "o")
+    PVE(["https://node1:8006"], "r", "o", verify=False)
+    assert seen == [True, False]
