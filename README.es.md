@@ -185,6 +185,21 @@ Ninguno tiene `Sys.Modify` ni acceso a consola.
 
 ## Dentro de cada guest
 
+Para añadir guests a un servidor que ya está instalado y en ejecución, desde
+un nodo Proxmox ejecuta:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- --add-guests
+```
+
+El instalador detecta el LXC llamado `mcp-proxmox-secure`, muestra los guests
+disponibles y permite elegir cuáles pueden recibir cambios aprobados por Telegram.
+Los guests ya configurados se conservan; volver a seleccionar uno permite cambiar
+su nivel de acceso. Si hay varios servidores, añade `--ct VMID`. El proceso actualiza
+la configuración y reinicia el servicio; no modifica HA ni la replicación. La
+instalación dentro de los guests se hace desde el nodo, no mediante una solicitud
+de Telegram.
+
 Para que el asistente pueda leer un archivo de log, agrega su ruta absoluta a `/etc/mcp-guest/logs.allow` en ese guest. Para dejar un guest en solo lectura más adelante, ejecuta el instalador de nuevo para ese guest sin marcarlo para cambios: su llave ops queda revocada.
 
 ## Conectar un cliente

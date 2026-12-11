@@ -21,7 +21,7 @@ case "$2" in
   {"vmid":104,"type":"lxc","node":"nodo1","status":"stopped","name":"ct4"},
   {"vmid":9000,"type":"qemu","node":"nodo1","status":"stopped","name":"tpl","template":1}'
   # the MCP's LXC, once created on nodo2's side of the test (to exercise SSH to another node)
-  [[ -f $STATE/ct110 ]] && echo ',{"vmid":110,"type":"lxc","node":"nodo2","status":"running","name":"mcp"}'
+  [[ -f $STATE/ct110 ]] && echo ',{"vmid":110,"type":"lxc","node":"nodo2","status":"running","name":"mcp-proxmox-secure"}'
   echo ']' ;;
 /cluster/nextid) echo 110 ;;
 /nodes/nodo1/storage) echo '[{"storage":"local","type":"dir","active":1},{"storage":"tank","type":"zfspool","active":1},
@@ -68,7 +68,7 @@ perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$ou
     "ssh": 'shift 4; echo "ssh $*" >>"$LOG"; eval "$*"',
     "whiptail": "exit 1",
     "pveam": r"""echo "pveam $*" >>"$LOG"
-[[ $1 == available ]] && echo "system debian-13-standard_13.1-2_amd64.tar.zst"; :""",
+[[ $1 == available ]] && echo "system debian-13-standard_13.1-2_amd64.tar.zst amd64"; :""",
     "pvesr": r"""echo "pvesr $*" >>"$LOG"; [[ $1 == create-local-job ]] && touch "$STATE/repl"
 [[ $1 == list && -f $STATE/repl ]] && echo "110-0 nodo1"; :""",
     "ha-manager": r"""echo "ha $*" >>"$LOG"; [[ $1 == add ]] && touch "$STATE/ha"
@@ -235,6 +235,69 @@ def test_lxc_cannot_pair_itself(env, tmp_path):
         stdin=subprocess.DEVNULL,
     )
     assert r.returncode != 0 and "own LXC" in r.stderr
+
+
+def test_add_guests_reuses_running_lxc_and_keeps_existing_guests(env, tmp_path):
+    cfg = tmp_path / "mcp-proxmox-secure"
+    first = run(env, cfg, "--guests", "103", "--ops-guests", "103")
+    assert first.returncode == 0, first.stderr
+    subprocess.run(["tar", "-czf", str(tmp_path / "ct-config.tgz"), "-C", str(tmp_path), cfg.name], check=True)
+    (tmp_path / "ct110").touch()
+    r = subprocess.run(
+        [str(REPO / "pve/install.sh"), "--add-guests", "--guests", "105", "--ops-guests", "none", "--yes"],
+        env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode == 0, r.stderr
+    assert set(ct_config(tmp_path)["guests"]) == {"103", "105"}
+    assert "HA and replication unchanged" in r.stdout
+    log = Path(env["LOG"]).read_text()
+    assert "pct create 110" not in log
+    assert "ha add" not in log and "pvesr create" not in log
+    assert log.count("token add") == 2
+
+
+def test_add_guests_never_creates_an_lxc(env, tmp_path):
+    r = subprocess.run(
+        [str(REPO / "pve/install.sh"), "--add-guests", "--ct", "110", "--guests", "103",
+         "--ops-guests", "none", "--yes"],
+        env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode != 0
+    assert "needs an existing running LXC" in r.stderr
+    assert not (tmp_path / "ct110").exists()
+
+
+def test_add_guests_shows_menus_with_changes_disabled_by_default(env, tmp_path):
+    import pty
+
+    cfg = tmp_path / "mcp-proxmox-secure"
+    assert run(env, cfg, "--guests", "103", "--ops-guests", "none",
+               "--telegram-chat-id", "1", "--telegram-approver", "1").returncode == 0
+    (cfg / "secrets/telegram-bot-token").write_text("test-token\n")
+    subprocess.run(["tar", "-czf", str(tmp_path / "ct-config.tgz"), "-C", str(tmp_path), cfg.name], check=True)
+    (tmp_path / "ct110").touch()
+    menu = tmp_path / "bin" / "whiptail"
+    menu.write_text(
+        '#!/bin/bash\necho "menu $*" >>"$LOG"\n'
+        'if [[ ! -f $STATE/menu-used ]]; then touch "$STATE/menu-used"; echo 105 >&2; fi\n'
+    )
+    menu.chmod(0o755)
+    master, slave = pty.openpty()
+    try:
+        r = subprocess.run(
+            [str(REPO / "pve/install.sh"), "--add-guests", "--yes"],
+            env=env, stdin=slave, capture_output=True, text=True, timeout=30,
+        )
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert r.returncode == 0, r.stderr
+    assert set(ct_config(tmp_path)["guests"]) == {"103", "105"}
+    log = Path(env["LOG"]).read_text()
+    menus = [line for line in log.splitlines() if line.startswith("menu ")]
+    assert len(menus) == 2
+    assert "105 vm5 (qemu on nodo2) off" in menus[1]
+    assert "ops 105" not in log
 
 
 def test_asks_again_for_an_ip_without_prefix(env, tmp_path):
