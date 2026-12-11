@@ -256,7 +256,10 @@ power, rollback).
 Set it up:
 
 1. In Home Assistant, create a dedicated user (e.g. `mcp`), log in as it and create a long-lived
-   access token (Profile > Security). The Supervisor actions (`hassio.*`) need an administrator.
+   access token (Profile > Security). Make the user an
+   administrator: without it `ha_log`, `ha_app_restart` and `ha_backup` get HTTP 401, because Home
+   Assistant only lets administrators reach the Supervisor's logs and actions. Turn on "Can only log in
+   from the local network" for that user.
 2. Run the installer with `--homeassistant http://<ha-address>:8123`. It asks for the token (or use
    `--ha-token-file F`) and for the VMID of the Home Assistant VM (`--ha-vmid`, or `none`), which gets a
    Proxmox snapshot before each change. Later runs keep it; `--homeassistant none` removes it.

@@ -9,6 +9,8 @@ Levels:
                SSH actions take a snapshot first.
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
+  ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
+               list of actions after approval with a snapshot of its VM first.
 Nothing here deletes guests, disks or storage, or changes firewall,
 permissions or cluster networking.
 """
@@ -75,6 +77,7 @@ JobId = Annotated[str, Field(pattern=r"^[1-9][0-9]{2,8}-[0-9]{1,3}$", descriptio
 
 INSTRUCTIONS = """\
 Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
+For Home Assistant OS, when the ha_* tools are present, use them instead of SSH.
 Read tools run immediately. Tools that change something (restarts, upgrades,
 commands, power, rollback) do not run immediately: they return an action id and
 wait for a human to approve them in Telegram. Check the outcome with

@@ -250,7 +250,10 @@ snapshots, energía, rollback).
 Configuración:
 
 1. En Home Assistant, crea un usuario dedicado (p. ej. `mcp`), entra con él y crea un token de larga
-   duración (Perfil > Seguridad). Las acciones del Supervisor (`hassio.*`) requieren administrador.
+   duración (Perfil > Seguridad). Hazlo
+   administrador: sin eso `ha_log`, `ha_app_restart` y `ha_backup` reciben HTTP 401, porque Home
+   Assistant solo deja a los administradores llegar a los logs y acciones del Supervisor. Activa
+   "Solo puede iniciar sesión desde la red local" en ese usuario.
 2. Ejecuta el instalador con `--homeassistant http://<dirección-ha>:8123`. Pide el token (o usa
    `--ha-token-file F`) y el VMID de la VM de Home Assistant (`--ha-vmid`, o `none`), a la que se le toma
    un snapshot de Proxmox antes de cada cambio. Las ejecuciones siguientes lo conservan;
