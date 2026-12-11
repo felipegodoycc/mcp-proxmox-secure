@@ -12,11 +12,11 @@ expire=$(($(date +%s) + expire_days * 86400))
 
 role() { pveum role add "$1" -privs "$2" 2>/dev/null || pveum role modify "$1" -privs "$2"; }
 role MCPRead "Sys.Audit,Sys.Syslog,VM.Audit,VM.GuestAgent.Audit,Datastore.Audit,Pool.Audit,SDN.Audit"
-role MCPOps "VM.PowerMgmt,VM.Snapshot,VM.Snapshot.Rollback"
+role MCPOps "VM.PowerMgmt,VM.Snapshot,VM.Snapshot.Rollback,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.Config.HWType,VM.Config.CDROM,VM.Config.Cloudinit"
 
 pveum user add mcp@pve --comment "mcp-proxmox-secure (API tokens only, no password)" 2>/dev/null || true
 pveum acl modify / -user mcp@pve -role MCPRead
-pveum acl modify /vms -user mcp@pve -role MCPOps
+pveum acl modify /vms -user mcp@pve -role MCPRead,MCPOps
 
 for t in read ops; do
 	if pveum user token list mcp@pve --output-format json | grep -q "\"tokenid\":\"$t\""; then

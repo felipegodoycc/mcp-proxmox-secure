@@ -59,7 +59,7 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | --- | --- | --- |
 | 0, lectura | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `action_status` | No |
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
-| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback` | Telegram, con snapshot previo para comandos |
+| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk` | Telegram, con snapshot previo para comandos |
 
 A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. El mantenimiento del host Proxmox (actualizar nodos, servicios del host) queda fuera por ahora.
 
@@ -179,11 +179,26 @@ Todo lo que hace el instalador se puede hacer a mano: `pve/setup-pve-token.sh` c
 `mcp@pve` recibe dos tokens con separación de privilegios que expiran a los 180 días:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` y `SDN.Audit` en `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot` y `VM.Snapshot.Rollback` en `/vms`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) en `/vms`, usados solo en solicitudes aprobadas de `guest_configure` y `guest_resize_disk`. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts.
 
 Ninguno tiene `Sys.Modify` ni acceso a consola.
 
 ## Dentro de cada guest
+
+Para añadir guests a un servidor que ya está instalado y en ejecución, desde
+un nodo Proxmox ejecuta:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- --add-guests
+```
+
+El instalador detecta el LXC llamado `mcp-proxmox-secure`, muestra los guests
+disponibles y permite elegir cuáles pueden recibir cambios aprobados por Telegram.
+Los guests ya configurados se conservan; volver a seleccionar uno permite cambiar
+su nivel de acceso. Si hay varios servidores, añade `--ct VMID`. El proceso actualiza
+la configuración y reinicia el servicio; no modifica HA ni la replicación. La
+instalación dentro de los guests se hace desde el nodo, no mediante una solicitud
+de Telegram.
 
 Para que el asistente pueda leer un archivo de log, agrega su ruta absoluta a `/etc/mcp-guest/logs.allow` en ese guest. Para dejar un guest en solo lectura más adelante, ejecuta el instalador de nuevo para ese guest sin marcarlo para cambios: su llave ops queda revocada.
 

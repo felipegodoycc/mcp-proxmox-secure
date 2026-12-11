@@ -210,6 +210,29 @@ class Ops:
 
     async def execute(self, a: Action) -> str:
         path = await self.pve.guest_path(a.vmid)
+        if a.kind == "guest_config":
+            config = await self.pve.get(f"{path}/config")
+            if config.get("digest") != a.params["digest"]:
+                return "FAILED: guest configuration changed after approval was requested; submit a new request"
+            result = await self.pve.put(f"{path}/config", **a.params["changes"], digest=a.params["digest"])
+            if isinstance(result, str) and result.startswith("UPID:"):
+                status = await self.pve.wait_task(result)
+                return (
+                    f"task {result}: OK"
+                    if status.get("exitstatus") == "OK"
+                    else f"FAILED: task {result}: {status.get('exitstatus')}"
+                )
+            return "Configuration accepted by Proxmox; some VM changes may require a restart."
+        if a.kind == "disk_resize":
+            result = await self.pve.put(f"{path}/resize", **a.params)
+            if isinstance(result, str) and result.startswith("UPID:"):
+                status = await self.pve.wait_task(result)
+                return (
+                    f"task {result}: OK"
+                    if status.get("exitstatus") == "OK"
+                    else f"FAILED: task {result}: {status.get('exitstatus')}"
+                )
+            return "Disk resize accepted by Proxmox; inspect the guest filesystem separately."
         if a.kind == "power":
             return await self.run_task(await self.pve.post(f"{path}/status/{a.params['action']}"))
         if a.kind == "rollback":
@@ -440,6 +463,54 @@ def build(ops: Ops) -> MCPServer:
         the user asked about. Needs human approval; returns an action id.
         """
         return await ssh_action(ctx, "guest_run_command", vmid, command, reason, f"run as root:\n{command}")
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_configure(ctx: Context, vmid: Vmid, changes: dict[str, str], reason: Reason) -> str:
+        """Request Proxmox guest configuration changes. Each key and value is shown in Telegram."""
+        if not changes or len(changes) > 20:
+            raise ToolError("provide between 1 and 20 configuration parameters")
+        if any(
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", k)
+            or k in {"digest", "skiplock"}
+            or any(ord(c) < 32 for c in v)
+            for k, v in changes.items()
+        ):
+            raise ToolError("invalid configuration parameter or control character")
+        rendered = json.dumps(changes, ensure_ascii=True, sort_keys=True)
+        if len(rendered) > 1800:
+            raise ToolError("configuration request is too long for Telegram approval")
+        try:
+            path = await pve.guest_path(vmid)
+            config = await pve.get(f"{path}/config")
+            digest = config["digest"]
+        except (PVEError, KeyError) as e:
+            raise ToolError(f"cannot read the current guest configuration: {e}") from e
+        return await ops.request(
+            ctx,
+            "guest_configure",
+            vmid,
+            "guest_config",
+            {"changes": changes, "digest": digest},
+            reason,
+            f"change guest configuration to: {rendered}",
+        )
+
+    @mcp.tool(annotations=IMPACT)
+    async def guest_resize_disk(ctx: Context, vmid: Vmid, disk: str, size: str, reason: Reason) -> str:
+        """Request a guest disk size change through Proxmox; the guest filesystem may need a separate resize."""
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", disk):
+            raise ToolError("invalid disk name")
+        if not re.fullmatch(r"\+?[1-9][0-9]*(?:[KMGTP])?", size):
+            raise ToolError("invalid size; use for example +10G or 20G")
+        return await ops.request(
+            ctx,
+            "guest_resize_disk",
+            vmid,
+            "disk_resize",
+            {"disk": disk, "size": size},
+            reason,
+            f"resize disk {disk} to {size}",
+        )
 
     @mcp.tool(annotations=IMPACT)
     async def guest_power(ctx: Context, vmid: Vmid, action: Literal["shutdown", "reboot"], reason: Reason) -> str:

@@ -59,7 +59,14 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | --- | --- | --- |
 | 0, read | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `action_status` | None |
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
-| 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback` | Telegram, snapshot first for commands |
+| 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk` | Telegram, snapshot first for commands |
+
+`guest_configure` requests guest configuration changes, including CPU, memory and
+network. Exact parameter values are sent to Telegram and the audit log; do not include
+passwords or other secrets. The request is rejected if the configuration changes before
+approval. `guest_resize_disk` requests a disk resize; the guest filesystem may need a
+separate expansion. Proxmox may require additional storage or SDN permissions, and some
+VM changes take effect after restart. Neither operation automatically takes a snapshot.
 
 There is deliberately no tool to delete guests, disks or storage, or to change firewall rules, permissions or cluster networking. Proxmox host maintenance (node upgrades, host services) is out of scope for now.
 
@@ -179,7 +186,7 @@ Everything the installer does can be done by hand: `pve/setup-pve-token.sh` crea
 `mcp@pve` gets two privilege-separated tokens that expire after 180 days:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` and `SDN.Audit` on `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot` and `VM.Snapshot.Rollback` on `/vms`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` and the `VM.Config.*` privileges (CPU, memory, disk, network, options, hardware type, CD-ROM, cloud-init) on `/vms`, used only for approved `guest_configure` and `guest_resize_disk` requests. Proxmox still reserves host bind mounts, raw LXC keys, `args` and hook scripts to `root@pam`.
 
 Neither has `Sys.Modify` or console access.
 

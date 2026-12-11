@@ -32,12 +32,14 @@ fi
 repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver='' reconfigure='' rotate_tokens=0
+add_guests=0
 
 usage() {
 	sed -n '3,15p' "$repo/pve/install.sh" | sed 's/^# \{0,1\}//'
 	cat <<'EOF'
 Options:
   --server lxc|node|none     where the server runs (default: ask)
+  --add-guests               select guests for an existing running MCP LXC
   --ct VMID                  with --server lxc: the LXC to use; created if it does not exist (default: ask)
   --ct-ip CIDR, --ct-gw IP   new LXC: static address (e.g. 192.0.2.70/24) and gateway
   --ct-bridge BR, --ct-storage S   new LXC: network bridge and root disk storage (default: ask, from this node's)
@@ -61,6 +63,7 @@ say() { echo "==> $*"; }
 while (($#)); do
 	case $1 in
 	--server) server=$2; shift 2 ;;
+	--add-guests) add_guests=1; shift ;;
 	--mcp-ip) mcp_ip=$2; shift 2 ;;
 	--ct) ct=$2; shift 2 ;;
 	--ct-ip) ct_ip=$2; shift 2 ;;
@@ -105,6 +108,11 @@ valid() {
 	done
 }
 ipv4='([0-9]{1,3}\.){3}[0-9]{1,3}'
+
+if ((add_guests)); then
+	[[ -z $server || $server == lxc ]] || die "--add-guests requires --server lxc"
+	server=lxc
+fi
 
 if [[ -z $server ]]; then
 	[[ -t 0 ]] || die "no terminal for the menu: pass --server lxc|node|none"
@@ -189,8 +197,20 @@ new_ct=0
 if [[ $server == lxc ]]; then
 	if [[ -z $ct ]]; then
 		ct_default=
-		for vmid in "${!g_name[@]}"; do [[ ${g_name[$vmid]} == mcp-proxmox-secure ]] && ct_default=$vmid; done
-		ask "VMID of the LXC for the server (an existing one, or a free VMID to create it)" ct "${ct_default:-$(pvesh get /cluster/nextid)}"
+		for vmid in "${!g_name[@]}"; do
+			if [[ ${g_name[$vmid]} == mcp-proxmox-secure && ${g_type[$vmid]} == lxc ]]; then
+				if ((add_guests)) && [[ -n $ct_default ]]; then
+					die "multiple MCP LXCs found; specify the server with --ct"
+				fi
+				ct_default=$vmid
+			fi
+		done
+		if ((add_guests)); then
+			[[ -n $ct_default ]] || die "no MCP LXC found; specify an existing server with --ct"
+			ct=$ct_default
+		else
+			ask "VMID of the LXC for the server (an existing one, or a free VMID to create it)" ct "${ct_default:-$(pvesh get /cluster/nextid)}"
+		fi
 	fi
 	valid ct '^[0-9]+$' "a VMID" "VMID of the LXC for the server"
 	if [[ -n ${g_type[$ct]:-} ]]; then
@@ -199,6 +219,7 @@ if [[ $server == lxc ]]; then
 		# its address on the route towards this node: the one the guests will see
 		mcp_ip=$(in_guest "$ct" "ip -o route get ${node_ip[$local_node]:-1.1.1.1} | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'" | tr -d '[:space:]')
 	else
+		((add_guests == 0)) || die "--add-guests needs an existing running LXC; $ct does not exist"
 		new_ct=1
 		valid ct_ip "^$ipv4/([0-9]|[12][0-9]|3[0-2])\$" "an IPv4 address with its prefix length, e.g. 192.168.1.70/24" \
 			"Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)"
@@ -218,7 +239,13 @@ if [[ $server == lxc ]]; then
 		valid ct_storage "^($names)\$" "one of: ${names//|/, }" "Storage for its disk" "${storages[0]%% *}"
 		mcp_ip=${ct_ip%/*}
 	fi
-	[[ -n $ha ]] || { ha=yes; ask "Add the LXC to HA, so it restarts on another node if its node fails? (yes/no)" ha yes; }
+	if ((add_guests)); then
+		in_guest "$ct" "test -f /etc/mcp-proxmox-secure/config.toml" ||
+			die "LXC $ct has no MCP server configuration"
+		ha=no replicate_to=none
+	else
+		[[ -n $ha ]] || { ha=yes; ask "Add the LXC to HA, so it restarts on another node if its node fails? (yes/no)" ha yes; }
+	fi
 	if [[ -z $replicate_to ]]; then
 		replicate_to=none
 		for n in "${!node_ip[@]}"; do [[ $n == "$local_node" ]] || { replicate_to=$n; break; }; done
@@ -266,7 +293,10 @@ if [[ $ops_arg == none ]] || ((${#chosen[@]} == 0)); then
 elif [[ -n $ops_arg ]]; then
 	mapfile -t ops < <(tr ',' '\n' <<<"$ops_arg")
 else
-	mapfile -t ops < <(pick "Guests where approved changes may run (root, only after Telegram approval)" on "${chosen[@]}")
+	ops_default=on
+	((add_guests)) && ops_default=off
+	selection=$(pick "Guests where approved changes may run (root, only after Telegram approval)" "$ops_default" "${chosen[@]}") || exit 1
+	[[ -z $selection ]] || mapfile -t ops <<<"$selection"
 fi
 is_ops() { local v; for v in "${ops[@]}"; do [[ $v == "$1" ]] && return 0; done; return 1; }
 
@@ -317,7 +347,11 @@ fi
 
 echo
 if [[ $server == lxc ]]; then
-	echo "MCP server:         LXC $ct at $mcp_ip ($( ((new_ct)) && echo "new, on $local_node" || echo existing); HA: $ha; replication: $replicate_to)"
+	if ((add_guests)); then
+		echo "MCP server:         LXC $ct at $mcp_ip (existing; HA and replication unchanged)"
+	else
+		echo "MCP server:         LXC $ct at $mcp_ip ($( ((new_ct)) && echo "new, on $local_node" || echo existing); HA: $ha; replication: $replicate_to)"
+	fi
 else
 	echo "MCP server address: $mcp_ip"
 	echo "Configuration dir:  $out"
@@ -335,8 +369,13 @@ fi
 if ((new_ct)); then
 	say "creating LXC $ct"
 	pveam update >/dev/null || true
-	tpl=$(pveam available --section system | awk '$2 ~ /^debian-13-standard_/ {print $2}' | sort -V | tail -1)
-	[[ -n $tpl ]] || die "no Debian 13 template found with pveam available"
+	case $(uname -m) in
+		x86_64) template_arch=amd64 ;;
+		aarch64|arm64) template_arch=arm64 ;;
+		*) die "unsupported host architecture: $(uname -m)" ;;
+	esac
+	tpl=$(pveam available --section system | awk -v arch="$template_arch" '$2 ~ /^debian-13-standard_/ && $3 == arch {print $2}' | sort -V | tail -1)
+	[[ -n $tpl ]] || die "no Debian 13 template for $template_arch found with pveam available"
 	# shortcut: the template goes to the "local" storage of default installs; add an option if someone lacks it
 	pveam list local | grep -q "$tpl" || pveam download local "$tpl" >/dev/null
 	pct create "$ct" "local:vztmpl/$tpl" --hostname mcp-proxmox-secure --unprivileged 1 --features nesting=1 \
