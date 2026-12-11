@@ -61,7 +61,7 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
 | 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
-| Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_core_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
+| Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
 
 A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; otros servicios del host quedan fuera.
 
@@ -260,7 +260,7 @@ Configuración:
 | --- | --- |
 | `ha_status` | Versión, estado, modo seguro y de recuperación |
 | `ha_updates` | Todas las entidades de actualización: Core, Supervisor, OS, apps; versión instalada y última |
-| `ha_core_log` | Últimas líneas del log de Core, con filtro opcional. Los logs de las apps y del Supervisor no están en esta API |
+| `ha_log` | Últimas líneas del log de Core, del Supervisor, del host o de una app, con filtro opcional (se leen del journal del Supervisor; requiere token de administrador) |
 | `ha_update_install` | Tras aprobación: `update.install` de una entidad, con backup de Home Assistant antes si la entidad lo permite |
 | `ha_app_restart` | Tras aprobación: reinicia una app (add-on) |
 | `ha_restart` | Tras aprobación: reinicia Home Assistant Core |

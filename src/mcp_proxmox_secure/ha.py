@@ -39,8 +39,8 @@ class HA:
     async def get(self, path: str) -> Any:
         return (await self._call("GET", path)).json()
 
-    async def text(self, path: str) -> str:
-        return (await self._call("GET", path)).text
+    async def text(self, path: str, headers: dict[str, str] | None = None) -> str:
+        return (await self._call("GET", path, headers=headers)).text
 
     async def call(self, domain: str, service: str, data: dict[str, Any]) -> Any:
         return (await self._call("POST", f"/api/services/{domain}/{service}", json=data)).json()

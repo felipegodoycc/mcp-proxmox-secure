@@ -902,6 +902,7 @@ def build(ops: Ops) -> MCPServer:
 APP_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 UPDATE_ENTITY = re.compile(r"^update\.[a-z0-9_]{1,128}$")
 UPDATE_FEATURE_BACKUP = 8  # UpdateEntityFeature.BACKUP
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def ha_tools(mcp: MCPServer, ops: Ops) -> None:
@@ -911,9 +912,9 @@ def ha_tools(mcp: MCPServer, ops: Ops) -> None:
     vmid = ops.cfg.ha_vmid or 0
     target = f"Home Assistant · VM {vmid}" if vmid else "Home Assistant"
 
-    async def get(ctx: Context, tool: str, path: str, text: bool = False) -> Any:
+    async def get(ctx: Context, tool: str, path: str, headers: dict[str, str] | None = None) -> Any:
         try:
-            data = await (ha.text(path) if text else ha.get(path))
+            data = await (ha.text(path, headers) if headers else ha.get(path))
         except HAError as e:
             raise ToolError(str(e)) from e
         ops.audit.write(client=ops.client(ctx), tool=tool, level=0)
@@ -967,16 +968,29 @@ def ha_tools(mcp: MCPServer, ops: Ops) -> None:
         return redact(json.dumps(sorted(rows, key=lambda r: r["entity_id"]), indent=1))
 
     @mcp.tool(annotations=READ)
-    async def ha_core_log(
+    async def ha_log(
         ctx: Context,
+        source: Annotated[
+            str,
+            Field(description='"core", "supervisor", "host", or an app (add-on) slug such as core_mosquitto.'),
+        ] = "core",
         lines: Annotated[int, Field(ge=1, le=2000)] = 200,
         contains: Annotated[str | None, Field(max_length=100)] = None,
     ) -> str:
-        """Last lines of the Home Assistant Core log (errors and warnings since the last start), optionally filtered.
+        """Last lines of a Home Assistant OS log (Core, Supervisor, host or one app), optionally filtered.
 
-        App (add-on) and Supervisor logs are not available through this API.
+        Read through the Supervisor's journal; the token's user must be an administrator.
         """
-        out = (await get(ctx, "ha_core_log", "/api/error_log", text=True)).splitlines()
+        if source in ("core", "supervisor", "host"):
+            path = f"/api/hassio/{source}/logs"
+        elif APP_SLUG.match(source):
+            path = f"/api/hassio/addons/{source}/logs"
+        else:
+            raise ToolError('source must be "core", "supervisor", "host" or an app slug')
+        # Supervisor log API: "lines" (minimum 2) and "no_colors"; filtering needs more lines to search in
+        n = max(lines, 2) if not contains else 5000
+        text = await get(ctx, "ha_log", f"{path}?lines={n}&no_colors", {"Accept": "text/plain"})
+        out = ANSI.sub("", text).splitlines()
         if contains:
             out = [line for line in out if contains.lower() in line.lower()]
         return redact("\n".join(out[-lines:]))

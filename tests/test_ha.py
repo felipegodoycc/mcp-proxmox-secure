@@ -26,6 +26,7 @@ class FakeHA:
     def __init__(self, renamed: bool = True) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.fail: Exception | None = None
+        self.log_requests: list[tuple[str, dict[str, str] | None]] = []
         hassio = {"app_restart": {}, "backup_partial": {}} if renamed else {"addon_restart": {}, "backup_partial": {}}
         self.data = {
             "/api/states": [CORE, MQTT, {"entity_id": "light.kitchen", "state": "on", "attributes": {}}],
@@ -36,8 +37,10 @@ class FakeHA:
     async def get(self, path: str) -> Any:
         return self.data[path]
 
-    async def text(self, path: str) -> str:
-        return "2026-12-11 INFO start\n2026-12-11 ERROR [mqtt] password=hunter2 refused\n2026-12-11 WARNING slow"
+    async def text(self, path: str, headers: dict[str, str] | None = None) -> str:
+        self.log_requests.append((path, headers))
+        lines = ["\x1b[32m2026-12-11 INFO start\x1b[0m", "2026-12-11 ERROR [mqtt] password=hunter2 refused"]
+        return "\n".join([*lines, "2026-12-11 WARNING slow"])
 
     async def call(self, domain: str, service: str, data: dict[str, Any]) -> Any:
         self.calls.append((domain, service, data))
@@ -64,9 +67,7 @@ async def tools(ops: Ops) -> set[str]:
 @pytest.mark.anyio
 async def test_ha_tools_only_when_configured(ops, tmp_path) -> None:
     assert not any(t.startswith("ha_") for t in await tools(ops))
-    assert {"ha_status", "ha_updates", "ha_core_log", "ha_update_install", "ha_restart"} <= await tools(
-        ha_ops(tmp_path)
-    )
+    assert {"ha_status", "ha_updates", "ha_log", "ha_update_install", "ha_restart"} <= await tools(ha_ops(tmp_path))
 
 
 @pytest.mark.anyio
@@ -74,12 +75,20 @@ async def test_ha_reads(tmp_path) -> None:
     ops = ha_ops(tmp_path)
     async with Client(build(ops)) as c:
         updates = (await c.call_tool("ha_updates", {"available_only": True})).content[0].text
-        log = (await c.call_tool("ha_core_log", {"contains": "error"})).content[0].text
+        log = (await c.call_tool("ha_log", {"contains": "error"})).content[0].text
+        app_log = (await c.call_tool("ha_log", {"source": "core_mosquitto", "lines": 1})).content[0].text
+        bad = await c.call_tool("ha_log", {"source": "../config"})
         status = (await c.call_tool("ha_status", {})).content[0].text
     assert "home_assistant_core_update" in updates and "mosquitto" not in updates and "light." not in updates
     assert '"backup_supported": true' in updates
     assert "[mqtt]" in log and "hunter2" not in log and "slow" not in log
     assert '"state": "RUNNING"' in status and ops.tg.asked == []
+    assert app_log == "2026-12-11 WARNING slow" and bad.is_error
+    assert ops.ha.log_requests[0][0] == "/api/hassio/core/logs?lines=5000&no_colors"
+    assert ops.ha.log_requests[1] == (
+        "/api/hassio/addons/core_mosquitto/logs?lines=2&no_colors",
+        {"Accept": "text/plain"},
+    )
 
 
 @pytest.mark.anyio

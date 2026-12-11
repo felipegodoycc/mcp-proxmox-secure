@@ -61,7 +61,7 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
 | 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run` | Telegram, snapshot first for commands |
 | 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
-| Home Assistant OS (optional) | `ha_status`, `ha_updates`, `ha_core_log` (read); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram for changes, snapshot of the VM first; see [Home Assistant OS](#home-assistant-os-optional) |
+| Home Assistant OS (optional) | `ha_status`, `ha_updates`, `ha_log` (read); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram for changes, snapshot of the VM first; see [Home Assistant OS](#home-assistant-os-optional) |
 
 `guest_configure` requests guest configuration changes, including CPU, memory and
 network. Exact parameter values are sent to Telegram and the audit log; do not include
@@ -265,7 +265,7 @@ Set it up:
 | --- | --- |
 | `ha_status` | Version, state, safe and recovery mode |
 | `ha_updates` | Every update entity: Core, Supervisor, OS, apps; installed and latest version |
-| `ha_core_log` | Last lines of the Core log, optionally filtered. App and Supervisor logs are not available through this API |
+| `ha_log` | Last lines of the Core, Supervisor, host or one app's log, optionally filtered (read from the Supervisor journal; needs an administrator token) |
 | `ha_update_install` | After approval: `update.install` of one update entity, with a Home Assistant backup first where the entity supports it |
 | `ha_app_restart` | After approval: restart one app (add-on) |
 | `ha_restart` | After approval: restart Home Assistant Core |
