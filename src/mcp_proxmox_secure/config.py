@@ -51,6 +51,11 @@ class Config:
     # node maintenance (optional): root key pinned to mcp-node-ops on every node, node name -> SSH address
     ssh_node_key: str | None = None
     nodes: dict[str, str] = field(default_factory=dict)
+    # Home Assistant OS (optional): REST API with a long-lived token; ha_vmid gets a snapshot before changes
+    ha_url: str | None = None
+    ha_token: str | None = None
+    ha_verify: str | bool = True
+    ha_vmid: int | None = None
 
 
 def load(path: str | Path) -> Config:
@@ -71,6 +76,7 @@ def load(path: str | Path) -> Config:
         for vmid, g in raw.get("guests", {}).items()
     }
     nodes = raw.get("nodes", {})
+    hass = raw.get("homeassistant", {})
     approvers = frozenset(int(i) for i in tg["approver_ids"])
     if not approvers:
         raise ValueError("telegram.approver_ids must list at least one Telegram user id")
@@ -98,4 +104,8 @@ def load(path: str | Path) -> Config:
         guests=guests,
         ssh_node_key=nodes.get("ssh_key"),
         nodes=dict(nodes.get("hosts", {})) if nodes.get("ssh_key") else {},
+        ha_url=hass.get("url"),
+        ha_token=_secret(hass["token_file"]) if hass.get("url") else None,
+        ha_verify=hass.get("ca_bundle", True),
+        ha_vmid=int(hass["vmid"]) if hass.get("vmid") else None,
     )

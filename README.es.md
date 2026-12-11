@@ -61,6 +61,7 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
 | 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
+| Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_core_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
 
 A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; otros servicios del host quedan fuera.
 
@@ -236,6 +237,45 @@ Cómo: una cuarta llave SSH, `mcp-node`, va al `authorized_keys` de root en cada
 quien tome el servidor puede, sin Telegram, actualizar y reiniciar un nodo a la vez. Déjalo apagado si
 eso no es aceptable. Ejecuta el instalador de nuevo con `--node-maintenance no` para quitar la llave de
 los nodos.
+
+## Home Assistant OS (opcional)
+
+Home Assistant OS no tiene un SSH donde se pueda encerrar a un usuario de solo lectura: el root del
+host (puerto 22222) es solo para desarrolladores y no tiene soporte, y la app de SSH entrega el CLI
+`ha`, que controla todo el Supervisor ([documentación de Home Assistant](https://developers.home-assistant.io/docs/operating-system/debugging/)).
+Por eso el servidor usa la [API REST](https://developers.home-assistant.io/docs/api/rest/), con un
+token de larga duración. Las herramientas de Proxmox siguen funcionando sobre la VM (estado,
+snapshots, energía, rollback).
+
+Configuración:
+
+1. En Home Assistant, crea un usuario dedicado (p. ej. `mcp`), entra con él y crea un token de larga
+   duración (Perfil > Seguridad). Las acciones del Supervisor (`hassio.*`) requieren administrador.
+2. Ejecuta el instalador con `--homeassistant http://<dirección-ha>:8123`. Pide el token (o usa
+   `--ha-token-file F`) y el VMID de la VM de Home Assistant (`--ha-vmid`, o `none`), a la que se le toma
+   un snapshot de Proxmox antes de cada cambio. Las ejecuciones siguientes lo conservan;
+   `--homeassistant none` lo quita.
+
+| Herramienta | Qué hace |
+| --- | --- |
+| `ha_status` | Versión, estado, modo seguro y de recuperación |
+| `ha_updates` | Todas las entidades de actualización: Core, Supervisor, OS, apps; versión instalada y última |
+| `ha_core_log` | Últimas líneas del log de Core, con filtro opcional. Los logs de las apps y del Supervisor no están en esta API |
+| `ha_update_install` | Tras aprobación: `update.install` de una entidad, con backup de Home Assistant antes si la entidad lo permite |
+| `ha_app_restart` | Tras aprobación: reinicia una app (add-on) |
+| `ha_restart` | Tras aprobación: reinicia Home Assistant Core |
+| `ha_backup` | Tras aprobación: backup parcial (configuración y las apps indicadas) |
+
+La lista es cerrada: no hay herramienta que llame una acción cualquiera de Home Assistant. Las
+actualizaciones de Core y del OS reinician Home Assistant y cortan la conexión mientras corren; el
+resultado lo indica, y `ha_status` y `ha_updates` muestran cómo terminó unos minutos después. Las
+herramientas usan los nombres nuevos (`hassio.app_restart`) o los antiguos (`hassio.addon_restart`),
+según los que tenga tu Home Assistant.
+
+> [!WARNING]
+> Los tokens de Home Assistant no se pueden acotar: el token puede todo lo que puede su usuario, y vive
+> en el servidor. Quien tome el servidor controla Home Assistant, y con él lo que esté conectado en tu
+> casa (cerraduras, alarma, cámaras), sin pasar por Telegram. No lo actives si eso no es aceptable.
 
 ## Dentro de cada guest
 

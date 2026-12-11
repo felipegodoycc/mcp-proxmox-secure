@@ -61,6 +61,7 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
 | 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run` | Telegram, snapshot first for commands |
 | 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
+| Home Assistant OS (optional) | `ha_status`, `ha_updates`, `ha_core_log` (read); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram for changes, snapshot of the VM first; see [Home Assistant OS](#home-assistant-os-optional) |
 
 `guest_configure` requests guest configuration changes, including CPU, memory and
 network. Exact parameter values are sent to Telegram and the audit log; do not include
@@ -242,6 +243,44 @@ How: a fourth SSH key, `mcp-node`, goes into root's `authorized_keys` on every n
 someone who takes over the server can, without Telegram, put one node at a time through an upgrade
 and reboot. Leave it off if that is not acceptable. Run the installer again with
 `--node-maintenance no` to remove the key from the nodes.
+
+## Home Assistant OS (optional)
+
+Home Assistant OS has no SSH that a read-only user could be confined to: root on the host (port
+22222) is for developers only and unsupported, and the SSH app gives the `ha` CLI, which controls the
+whole Supervisor ([Home Assistant docs](https://developers.home-assistant.io/docs/operating-system/debugging/)).
+So the server talks to the [REST API](https://developers.home-assistant.io/docs/api/rest/) instead,
+with a long-lived access token. The Proxmox tools keep working on the VM itself (status, snapshots,
+power, rollback).
+
+Set it up:
+
+1. In Home Assistant, create a dedicated user (e.g. `mcp`), log in as it and create a long-lived
+   access token (Profile > Security). The Supervisor actions (`hassio.*`) need an administrator.
+2. Run the installer with `--homeassistant http://<ha-address>:8123`. It asks for the token (or use
+   `--ha-token-file F`) and for the VMID of the Home Assistant VM (`--ha-vmid`, or `none`), which gets a
+   Proxmox snapshot before each change. Later runs keep it; `--homeassistant none` removes it.
+
+| Tool | What it does |
+| --- | --- |
+| `ha_status` | Version, state, safe and recovery mode |
+| `ha_updates` | Every update entity: Core, Supervisor, OS, apps; installed and latest version |
+| `ha_core_log` | Last lines of the Core log, optionally filtered. App and Supervisor logs are not available through this API |
+| `ha_update_install` | After approval: `update.install` of one update entity, with a Home Assistant backup first where the entity supports it |
+| `ha_app_restart` | After approval: restart one app (add-on) |
+| `ha_restart` | After approval: restart Home Assistant Core |
+| `ha_backup` | After approval: partial backup (settings and the apps listed) |
+
+The list is closed: there is no tool that calls an arbitrary Home Assistant action. Core and OS
+updates restart Home Assistant and drop the connection while they run; the result then says so, and
+`ha_status` and `ha_updates` show the outcome a few minutes later. The tools use the current names
+(`hassio.app_restart`) or the older ones (`hassio.addon_restart`), whichever your Home Assistant has.
+
+> [!WARNING]
+> Home Assistant tokens cannot be scoped: the token can do everything its user can, and it lives on
+> the server. Someone who takes over the server controls Home Assistant, and through it whatever is
+> connected to your home (locks, alarm, cameras), without Telegram. Leave this off if that is not
+> acceptable.
 
 ## Inside each guest
 

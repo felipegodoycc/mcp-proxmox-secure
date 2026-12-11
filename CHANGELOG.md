@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Optional Home Assistant OS support through its REST API (installer `--homeassistant URL`, `--ha-token-file`, `--ha-vmid`): reads `ha_status`, `ha_updates`, `ha_core_log`; after approval in Telegram, with a Proxmox snapshot of the Home Assistant VM first, `ha_update_install` (with a Home Assistant backup where supported), `ha_app_restart`, `ha_restart`, `ha_backup`. The token cannot be scoped; see SECURITY.md.
 - Fix: `storage_content` returned no guest disks, because Proxmox hides them from a token without `VM.Config.Disk` on the guest. It now reads through the ops token (still a fixed GET), which gains `Datastore.Audit` on `/storage`. Re-run the installer to apply.
 - Telegram messages use HTML formatting: target, action, the exact command in a code block, reason, snapshot, expiry and client. Pressing a button updates the same message (approved/rejected/done/failed, by whom) and the result is a reply to it. The buttons are removed once a request is decided. All untrusted text is escaped.
 - Every tool that needs approval takes a required `explanation` argument: the model says what the action will do, shown in Telegram as written by the model, unverified. The fixed tools also show the server's own text for what they do. Clients that called these tools without it get a validation error.
