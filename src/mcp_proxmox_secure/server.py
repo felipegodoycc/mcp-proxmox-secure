@@ -62,8 +62,8 @@ Explanation = Annotated[
     Field(
         min_length=10,
         max_length=1000,
-        description="Plain-language explanation of what the command does, part by part, and what it changes or"
-        " restarts, for a person deciding whether to approve it. Write it in the user's language.",
+        description="Plain-language explanation of what this action will do, part by part, and what it changes,"
+        " restarts or interrupts, for a person deciding whether to approve it. Write it in the user's language.",
     ),
 ]
 Vmid = Annotated[int, Field(ge=100, le=999_999_999, description="Guest VMID.")]
@@ -78,8 +78,9 @@ Read tools run immediately. Tools that change something (restarts, upgrades,
 commands, power, rollback) do not run immediately: they return an action id and
 wait for a human to approve them in Telegram. Check the outcome with
 action_status. Never try to work around an approval or a refusal. Prefer
-reading logs and status before proposing a change, and explain the reason
-clearly: the approver sees it. Do not read secrets or configuration files with
+reading logs and status before proposing a change. In explanation, say plainly
+what the action will do and what it interrupts; in reason, why it is needed. The
+approver reads both, in the user's language. Do not read secrets or configuration files with
 credentials unless the user asked for it; that requires guest_run_command."""
 
 
@@ -189,11 +190,11 @@ class Ops:
 
     async def request(self, ctx: Context, tool: str, vmid: int, kind: str, params: dict[str, Any], reason: str,
                       what: str, target: str | None = None, code: str | None = None,
-                      explain: str | None = None, explain_by_model: bool = False) -> str:  # fmt: skip
+                      explanation: str = "", fixed: str | None = None) -> str:  # fmt: skip
         """Queue an action and ask for approval in Telegram.
 
         target describes a non-guest target (a node); code is shown verbatim (a command, changes);
-        explain says what it does: fixed text from this server, or the model's when explain_by_model.
+        explanation is the model's account of what the action does; fixed is this server's own text for it.
         """
         if target is None:
             try:
@@ -214,9 +215,10 @@ class Ops:
         ]
         if code:
             lines.append(f"<pre>{h(code)}</pre>")
-        if explain:
-            note = " <i>(written by the model, unverified)</i>" if explain_by_model else ""
-            lines += ["", f"<b>What it does</b>{note}", h(explain)]
+        if fixed:
+            lines += ["", "<b>What it does</b>", h(fixed)]
+        if explanation:
+            lines += ["", "<b>Explanation</b> <i>(written by the model, unverified)</i>", h(explanation)]
         lines += [
             "",
             "<b>Reason</b> <i>(written by the model, unverified)</i>",
@@ -560,14 +562,16 @@ def build(ops: Ops) -> MCPServer:
 
     # ---- level 2: queued until a person approves in Telegram ----
 
-    def ssh_action(ctx: Context, tool: str, vmid: int, command: str, reason: str, what: str, explain: str,
-                   explain_by_model: bool = False) -> Any:  # fmt: skip
+    def ssh_action(ctx: Context, tool: str, vmid: int, command: str, reason: str, what: str, explanation: str,
+                   fixed: str | None = None) -> Any:  # fmt: skip
         ops.host(vmid)  # fail now, not after approval, if the guest has no SSH host
         return ops.request(ctx, tool, vmid, "ssh", {"command": command}, reason, what, code=command,
-                           explain=explain, explain_by_model=explain_by_model)  # fmt: skip
+                           explanation=explanation, fixed=fixed)  # fmt: skip
 
     @mcp.tool(annotations=IMPACT)
-    async def guest_restart_service(ctx: Context, vmid: Vmid, unit: str, reason: Reason) -> str:
+    async def guest_restart_service(
+        ctx: Context, vmid: Vmid, unit: str, explanation: Explanation, reason: Reason
+    ) -> str:
         """Request a restart of one systemd unit inside a guest. Needs human approval; returns an action id."""
         if not UNIT.match(unit):
             raise ToolError("invalid unit name")
@@ -579,11 +583,14 @@ def build(ops: Ops) -> MCPServer:
             command,
             reason,
             f"restart service {unit}",
-            "Stops and starts the service (a short outage), then shows its status and last lines.",
+            explanation,
+            fixed="Stops and starts the service (a short outage), then shows its status and last lines.",
         )
 
     @mcp.tool(annotations=IMPACT)
-    async def guest_restart_container(ctx: Context, vmid: Vmid, container: str, reason: Reason) -> str:
+    async def guest_restart_container(
+        ctx: Context, vmid: Vmid, container: str, explanation: Explanation, reason: Reason
+    ) -> str:
         """Request a restart of one Docker container inside a guest. Needs human approval; returns an action id."""
         if not CONTAINER.match(container):
             raise ToolError("invalid container name")
@@ -595,11 +602,12 @@ def build(ops: Ops) -> MCPServer:
             command,
             reason,
             f"restart Docker container {container}",
-            "Stops and starts the container (a short outage). Its image, volumes and settings stay the same.",
+            explanation,
+            fixed="Stops and starts the container (a short outage). Its image, volumes and settings stay the same.",
         )
 
     @mcp.tool(annotations=IMPACT)
-    async def guest_upgrade_packages(ctx: Context, vmid: Vmid, reason: Reason) -> str:
+    async def guest_upgrade_packages(ctx: Context, vmid: Vmid, explanation: Explanation, reason: Reason) -> str:
         """Request apt update + full-upgrade inside a guest (keeps existing config files). Needs human approval."""
         command = (
             "export DEBIAN_FRONTEND=noninteractive && apt-get update -q && "
@@ -613,7 +621,8 @@ def build(ops: Ops) -> MCPServer:
             command,
             reason,
             "upgrade packages (apt full-upgrade)",
-            "Refreshes the package lists and installs every available update, which may add or remove packages."
+            explanation,
+            fixed="Refreshes the package lists and installs every available update, which may add or remove packages."
             " Config files you changed are kept. Services restart as packages require; it says if a reboot is needed.",
         )
 
@@ -631,10 +640,12 @@ def build(ops: Ops) -> MCPServer:
         the user asked about. Needs human approval; returns an action id.
         """
         return await ssh_action(ctx, "guest_run_command", vmid, command, reason, "run a command as root",
-                                explanation, explain_by_model=True)  # fmt: skip
+                                explanation)  # fmt: skip
 
     @mcp.tool(annotations=IMPACT)
-    async def guest_configure(ctx: Context, vmid: Vmid, changes: dict[str, str], reason: Reason) -> str:
+    async def guest_configure(
+        ctx: Context, vmid: Vmid, changes: dict[str, str], explanation: Explanation, reason: Reason
+    ) -> str:
         """Request Proxmox guest configuration changes. Each key and value is shown in Telegram."""
         if not changes or len(changes) > 20:
             raise ToolError("provide between 1 and 20 configuration parameters")
@@ -663,10 +674,13 @@ def build(ops: Ops) -> MCPServer:
             reason,
             "change the guest configuration",
             code=json.dumps(changes, indent=1, ensure_ascii=False, sort_keys=True),
+            explanation=explanation,
         )
 
     @mcp.tool(annotations=IMPACT)
-    async def guest_resize_disk(ctx: Context, vmid: Vmid, disk: str, size: str, reason: Reason) -> str:
+    async def guest_resize_disk(
+        ctx: Context, vmid: Vmid, disk: str, size: str, explanation: Explanation, reason: Reason
+    ) -> str:
         """Request a guest disk size change through Proxmox; the guest filesystem may need a separate resize."""
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", disk):
             raise ToolError("invalid disk name")
@@ -680,6 +694,7 @@ def build(ops: Ops) -> MCPServer:
             {"disk": disk, "size": size},
             reason,
             f"resize disk {disk} to {size}",
+            explanation=explanation,
         )
 
     @mcp.tool(annotations=IMPACT)
@@ -687,6 +702,7 @@ def build(ops: Ops) -> MCPServer:
         ctx: Context,
         vmid: Vmid,
         target: Node,
+        explanation: Explanation,
         reason: Reason,
         schedule: Annotated[str, Field(pattern=r"^[A-Za-z0-9*/,:. -]{1,64}$")] = "*/15",
         rate: Annotated[float | None, Field(gt=0, le=10000, description="Limit in MB/s.")] = None,
@@ -718,10 +734,12 @@ def build(ops: Ops) -> MCPServer:
         what = f"create replication job {job_id}: {g['node']} → {target}, schedule {schedule}" + (
             f", max {rate} MB/s" if rate is not None else ""
         )
-        return await ops.request(ctx, "replication_create", vmid, "replication_create", params, reason, what)
+        return await ops.request(
+            ctx, "replication_create", vmid, "replication_create", params, reason, what, explanation=explanation
+        )
 
     @mcp.tool(annotations=IMPACT)
-    async def replication_run(ctx: Context, job_id: JobId, reason: Reason) -> str:
+    async def replication_run(ctx: Context, job_id: JobId, explanation: Explanation, reason: Reason) -> str:
         """Request an immediate run of an existing replication job (see replication_status). Needs human approval."""
         try:
             jobs = await pve.get("/cluster/replication")
@@ -732,20 +750,27 @@ def build(ops: Ops) -> MCPServer:
             raise ToolError(f"no replication job {job_id}")
         vmid = int(job["guest"])
         what = f"run replication job {job_id} now (to {job.get('target')})"
-        return await ops.request(ctx, "replication_run", vmid, "replication_run", {"id": job_id}, reason, what)
+        return await ops.request(
+            ctx, "replication_run", vmid, "replication_run", {"id": job_id}, reason, what, explanation=explanation
+        )
 
     @mcp.tool(annotations=IMPACT)
-    async def guest_power(ctx: Context, vmid: Vmid, action: Literal["shutdown", "reboot"], reason: Reason) -> str:
+    async def guest_power(
+        ctx: Context, vmid: Vmid, action: Literal["shutdown", "reboot"], explanation: Explanation, reason: Reason
+    ) -> str:
         """Request a clean shutdown or reboot of a guest through Proxmox. Needs human approval."""
-        return await ops.request(ctx, "guest_power", vmid, "power", {"action": action}, reason, f"{action} the guest")
+        return await ops.request(ctx, "guest_power", vmid, "power", {"action": action}, reason, f"{action} the guest",
+                                 explanation=explanation)  # fmt: skip
 
     @mcp.tool(annotations=IMPACT)
-    async def guest_rollback(ctx: Context, vmid: Vmid, snapshot: str, reason: Reason) -> str:
+    async def guest_rollback(ctx: Context, vmid: Vmid, snapshot: str, explanation: Explanation, reason: Reason) -> str:
         """Request a rollback of a guest to one of its snapshots (see guest_snapshots). Needs human approval."""
         if not SNAPSHOT.match(snapshot):
             raise ToolError("invalid snapshot name")
-        return await ops.request(ctx, "guest_rollback", vmid, "rollback", {"snapshot": snapshot}, reason,
-                                 f"roll back to snapshot {snapshot} (later changes are lost)")  # fmt: skip
+        what = f"roll back to snapshot {snapshot} (later changes are lost)"
+        return await ops.request(
+            ctx, "guest_rollback", vmid, "rollback", {"snapshot": snapshot}, reason, what, explanation=explanation
+        )
 
     # ---- Proxmox nodes: mcp-node-ops over the node key ----
 
@@ -762,6 +787,7 @@ def build(ops: Ops) -> MCPServer:
     async def node_upgrade(
         ctx: Context,
         node: Node,
+        explanation: Explanation,
         reason: Reason,
         reboot: Annotated[bool, Field(description="Reboot if a newer kernel gets installed.")] = True,
         allow_stay: Annotated[
@@ -812,7 +838,8 @@ def build(ops: Ops) -> MCPServer:
             memory,
         ])  # fmt: skip
         params = {"node": node, "reboot": reboot, "allow_stay": allow_stay}
-        return await ops.request(ctx, "node_upgrade", 0, "node_upgrade", params, reason, what, target=f"node {node}")
+        return await ops.request(ctx, "node_upgrade", 0, "node_upgrade", params, reason, what, target=f"node {node}",
+                                 explanation=explanation)  # fmt: skip
 
     @mcp.tool(annotations=READ)
     async def action_status(ctx: Context, action_id: Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]) -> str:

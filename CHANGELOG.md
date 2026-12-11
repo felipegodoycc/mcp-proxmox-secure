@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Telegram messages use HTML formatting: target, action, the exact command in a code block, reason, snapshot, expiry and client. Pressing a button updates the same message (approved/rejected/done/failed, by whom) and the result is a reply to it. The buttons are removed once a request is decided. All untrusted text is escaped.
-- Approval messages say what the action does: fixed text for the fixed tools, and a required `explanation` argument for `guest_run_command` (shown as written by the model, unverified).
+- Every tool that needs approval takes a required `explanation` argument: the model says what the action will do, shown in Telegram as written by the model, unverified. The fixed tools also show the server's own text for what they do. Clients that called these tools without it get a validation error.
 - Approval messages show the client token's name and the application name the MCP client reports. Installer `--add-client NAME` creates one more named token (e.g. for Codex); README shows the Codex configuration.
 - `storage_content` (read): volumes on a storage of a node, e.g. leftover replicated disks. `replication_create` and `replication_run`, after approval in Telegram: add a replication job for a guest, or run one now. The ops token gains `VM.Replicate`; every installer run now updates the roles, so re-run it to get the privilege.
 - Installer: warns instead of reporting "already configured" when a new server LXC reuses a VMID that still has a replication job from an earlier guest (the cause of "No common base snapshot"). README section on repairing that error.

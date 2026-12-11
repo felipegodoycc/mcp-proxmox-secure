@@ -283,9 +283,9 @@ Usa `https://` una vez que configures `tls_cert` y `tls_key`. Cualquier cliente 
 ## Mensajes de aprobación en Telegram
 
 Cada solicitud llega como un mensaje con el destino, la acción, el comando o los cambios exactos en un
-bloque de código, qué hace (texto fijo en las herramientas fijas; en `guest_run_command` el modelo
-debe escribir una explicación, marcada como no verificada), el motivo que dio el modelo (marcado como
-no verificado), si se toma snapshot antes,
+bloque de código, qué hace (en las herramientas fijas, un texto fijo del servidor), la explicación del
+modelo sobre lo que hará (toda herramienta que pide aprobación exige el argumento `explanation`;
+marcada como no verificada), el motivo que dio el modelo (marcado como no verificado), si se toma snapshot antes,
 cuándo vence, el token de cliente que la pidió y el nombre que la aplicación cliente declara de sí
 misma (lo que prueba quién es, es el token; el nombre de la aplicación es autodeclarado). Al apretar un
 botón se actualiza ese mismo mensaje (aprobado, rechazado, terminado o fallido, y por quién) y se

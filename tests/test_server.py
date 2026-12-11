@@ -31,7 +31,10 @@ async def test_read_tool_redacts(ops) -> None:
 @pytest.mark.anyio
 async def test_change_waits_for_approval_then_snapshots_and_runs(ops) -> None:
     async with Client(build(ops)) as c:
-        res = await c.call_tool("guest_restart_service", {"vmid": 107, "unit": "n8n", "reason": "n8n is stuck"})
+        res = await c.call_tool(
+            "guest_restart_service",
+            {"explanation": "what it does", "vmid": 107, "unit": "n8n", "reason": "n8n is stuck"},
+        )
     assert not res.is_error
     assert ops.ssh.ops_calls == []  # nothing ran yet
     action = ops.tg.asked[0]
@@ -60,8 +63,13 @@ async def test_rejected_action_never_runs(ops) -> None:
 @pytest.mark.anyio
 async def test_invalid_input_and_missing_host_are_refused(ops) -> None:
     async with Client(build(ops)) as c:
-        bad_unit = await c.call_tool("guest_restart_service", {"vmid": 107, "unit": "a;reboot", "reason": "x" * 10})
-        no_host = await c.call_tool("guest_restart_service", {"vmid": 108, "unit": "n8n", "reason": "x" * 10})
+        bad_unit = await c.call_tool(
+            "guest_restart_service",
+            {"explanation": "what it does", "vmid": 107, "unit": "a;reboot", "reason": "x" * 10},
+        )
+        no_host = await c.call_tool(
+            "guest_restart_service", {"explanation": "what it does", "vmid": 108, "unit": "n8n", "reason": "x" * 10}
+        )
         bad_read = await c.call_tool("guest_services", {"vmid": 107, "unit": "a;id"})
     assert bad_unit.is_error and no_host.is_error and bad_read.is_error
     assert ops.ssh.reads == []
@@ -90,7 +98,8 @@ async def test_guest_config_requires_approval_and_rechecks_digest(ops) -> None:
     ops.pve.put = put
     async with Client(build(ops)) as client:
         res = await client.call_tool(
-            "guest_configure", {"vmid": 107, "changes": {"memory": "512"}, "reason": "Increase memory"}
+            "guest_configure",
+            {"explanation": "what it does", "vmid": 107, "changes": {"memory": "512"}, "reason": "Increase memory"},
         )
     assert not res.is_error
     action = ops.tg.asked[-1]
@@ -103,7 +112,10 @@ async def test_guest_config_requires_approval_and_rechecks_digest(ops) -> None:
     assert len(writes) == 1
 
     async with Client(build(ops)) as client:
-        await client.call_tool("guest_configure", {"vmid": 107, "changes": {"cores": "2"}, "reason": "Increase cores"})
+        await client.call_tool(
+            "guest_configure",
+            {"explanation": "what it does", "vmid": 107, "changes": {"cores": "2"}, "reason": "Increase cores"},
+        )
     action = ops.tg.asked[-1]
     current["digest"] = "changed"
     await ops.decide(action.id, True, "telegram:7")
@@ -126,11 +138,13 @@ async def test_disk_resize_waits_for_approval_and_reports_failure(ops) -> None:
     ops.pve.wait_task = wait_task
     async with Client(build(ops)) as client:
         bad = await client.call_tool(
-            "guest_resize_disk", {"vmid": 107, "disk": "rootfs", "size": "+1G;id", "reason": "Grow disk"}
+            "guest_resize_disk",
+            {"explanation": "what it does", "vmid": 107, "disk": "rootfs", "size": "+1G;id", "reason": "Grow disk"},
         )
         assert bad.is_error
         res = await client.call_tool(
-            "guest_resize_disk", {"vmid": 107, "disk": "rootfs", "size": "+1G", "reason": "Grow disk"}
+            "guest_resize_disk",
+            {"explanation": "what it does", "vmid": 107, "disk": "rootfs", "size": "+1G", "reason": "Grow disk"},
         )
     assert not res.is_error
     action = ops.tg.asked[-1]
@@ -158,9 +172,17 @@ async def test_http_requires_a_known_token(ops) -> None:
 @pytest.mark.anyio
 async def test_node_upgrade_waits_for_approval_then_starts_the_cycle(ops) -> None:
     async with Client(build(ops)) as c:
-        bad = await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly", "allow_stay": ["rm -rf"]})
-        unknown = await c.call_tool("node_upgrade", {"node": "node9", "reason": "monthly"})
-        res = await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly", "allow_stay": ["ct:100"]})
+        bad = await c.call_tool(
+            "node_upgrade",
+            {"explanation": "what it does", "node": "node1", "reason": "monthly", "allow_stay": ["rm -rf"]},
+        )
+        unknown = await c.call_tool(
+            "node_upgrade", {"explanation": "what it does", "node": "node9", "reason": "monthly"}
+        )
+        res = await c.call_tool(
+            "node_upgrade",
+            {"explanation": "what it does", "node": "node1", "reason": "monthly", "allow_stay": ["ct:100"]},
+        )
     assert bad.is_error and unknown.is_error and not res.is_error
     assert ops.ssh.node_calls == []  # nothing ran yet
     action = ops.tg.asked[0]
@@ -191,7 +213,7 @@ async def test_node_cycle_outcome_reaches_telegram(ops) -> None:
         Result(0, "node: node1\nstate: completed 2026-12-11T00:09:00 upgraded and rebooted into 6.14\n"),
     ]
     async with Client(build(ops)) as c:
-        await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly"})
+        await c.call_tool("node_upgrade", {"explanation": "what it does", "node": "node1", "reason": "monthly"})
     await ops.decide(ops.tg.asked[0].id, True, "telegram:7:felipe")
     for _ in range(50):
         if any("completed" in n for n in ops.tg.notes):
@@ -217,7 +239,7 @@ async def test_node_upgrade_warns_when_memory_may_not_fit(ops) -> None:
 
     ops.pve.get = get
     async with Client(build(ops)) as c:
-        await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly"})
+        await c.call_tool("node_upgrade", {"explanation": "what it does", "node": "node1", "reason": "monthly"})
     summary = ops.tg.asked[0].summary
     assert "HA services that migrate away: ct:107" in summary
     assert "WARNING, MAY NOT FIT. Memory: leaving HA guests up to 6.0 GiB, free on other nodes 4.0 GiB" in summary
@@ -244,11 +266,24 @@ def replication_pve(ops, jobs):
 async def test_replication_create_and_run_need_approval(ops) -> None:
     replication_pve(ops, [{"id": "108-0", "guest": 108, "target": "node3"}])
     async with Client(build(ops)) as c:
-        same = await c.call_tool("replication_create", {"vmid": 108, "target": "node1", "reason": "restore HA"})
-        unknown = await c.call_tool("replication_create", {"vmid": 108, "target": "node9", "reason": "restore HA"})
-        res = await c.call_tool("replication_create", {"vmid": 108, "target": "node2", "reason": "restore HA"})
-        run = await c.call_tool("replication_run", {"job_id": "108-0", "reason": "sync now"})
-        missing = await c.call_tool("replication_run", {"job_id": "108-5", "reason": "sync now"})
+        same = await c.call_tool(
+            "replication_create",
+            {"explanation": "what it does", "vmid": 108, "target": "node1", "reason": "restore HA"},
+        )
+        unknown = await c.call_tool(
+            "replication_create",
+            {"explanation": "what it does", "vmid": 108, "target": "node9", "reason": "restore HA"},
+        )
+        res = await c.call_tool(
+            "replication_create",
+            {"explanation": "what it does", "vmid": 108, "target": "node2", "reason": "restore HA"},
+        )
+        run = await c.call_tool(
+            "replication_run", {"explanation": "what it does", "job_id": "108-0", "reason": "sync now"}
+        )
+        missing = await c.call_tool(
+            "replication_run", {"explanation": "what it does", "job_id": "108-5", "reason": "sync now"}
+        )
     assert same.is_error and unknown.is_error and missing.is_error
     assert not res.is_error and not run.is_error and ops.pve.posts == []  # nothing ran yet
     create, run_now = ops.tg.asked
@@ -266,7 +301,10 @@ async def test_replication_create_and_run_need_approval(ops) -> None:
 async def test_replication_create_refuses_a_second_job_to_the_same_node(ops) -> None:
     replication_pve(ops, [{"id": "108-0", "guest": 108, "target": "node2"}])
     async with Client(build(ops)) as c:
-        res = await c.call_tool("replication_create", {"vmid": 108, "target": "node2", "reason": "restore HA"})
+        res = await c.call_tool(
+            "replication_create",
+            {"explanation": "what it does", "vmid": 108, "target": "node2", "reason": "restore HA"},
+        )
     assert res.is_error and "already has a replication job" in res.content[0].text
 
 
@@ -295,7 +333,7 @@ async def test_telegram_message_is_formatted_escaped_and_updated(ops) -> None:
     assert "<b>Approval needed</b>" in a.summary and "<pre>echo '&lt;i&gt;' &amp;&amp; true</pre>" in a.summary
     assert '&lt;a href="https://evil.example"&gt;click&lt;/a&gt; &amp; &lt;b&gt;now&lt;/b&gt;' in a.summary
     assert "<a " not in a.summary and "app: mcp " in a.summary  # client self-reported name shown
-    assert "<b>What it does</b> <i>(written by the model, unverified)</i>\nprints &lt;i&gt; then" in a.summary
+    assert "<b>Explanation</b> <i>(written by the model, unverified)</i>\nprints &lt;i&gt; then" in a.summary
 
     await ops.decide(a.id, True, "telegram:7:felipe", 99)
     assert [m for m, _ in ops.tg.edits] == [99, 99]
@@ -307,9 +345,14 @@ async def test_telegram_message_is_formatted_escaped_and_updated(ops) -> None:
 
 
 @pytest.mark.anyio
-async def test_fixed_tools_explain_themselves_and_run_command_needs_explanation(ops) -> None:
+async def test_fixed_text_and_model_explanation_shown_and_explanation_required(ops) -> None:
     async with Client(build(ops)) as c:
-        await c.call_tool("guest_restart_service", {"vmid": 107, "unit": "n8n", "reason": "stuck worker"})
+        await c.call_tool(
+            "guest_restart_service",
+            {"explanation": "what it does", "vmid": 107, "unit": "n8n", "reason": "stuck worker"},
+        )
         res = await c.call_tool("guest_run_command", {"vmid": 107, "command": "true", "reason": "user asked"})
-    assert "<b>What it does</b>\nStops and starts the service" in ops.tg.asked[0].summary
+    summary = ops.tg.asked[0].summary
+    assert "<b>What it does</b>\nStops and starts the service" in summary
+    assert "<b>Explanation</b> <i>(written by the model, unverified)</i>\nwhat it does" in summary
     assert res.is_error and len(ops.tg.asked) == 1
