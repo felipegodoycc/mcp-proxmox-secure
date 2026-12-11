@@ -289,8 +289,8 @@ n8n tiene dos nodos MCP, y aquí se comportan distinto
   completa todos los argumentos, incluidos `explanation` y `reason`. No hay que hacer nada especial.
 - **MCP Client**, un paso normal del flujo sin agente: eliges la herramienta y escribes sus parámetros
   a mano. Toda herramienta que pide aprobación exige `explanation` y `reason`, así que un flujo que no
-  los incluye falla con un error de validación (los flujos armados antes de que existieran estos
-  argumentos se rompen así). Complétalos tú. Telegram igual los marca como "escrito por el modelo, no
+  los incluye falla con un error de validación (los flujos armados antes de que existiera `explanation`
+  se rompen así). Complétalos tú. Telegram igual los marca como "escrito por el modelo, no
   verificado", aunque aquí los escribió quien armó el flujo.
 
 > [!WARNING]

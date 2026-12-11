@@ -280,7 +280,7 @@ n8n has two MCP nodes, and they behave differently here
   every argument, `explanation` and `reason` included. Nothing special to do.
 - **MCP Client**, a regular workflow step with no agent: you pick the tool and type its parameters
   yourself. Every tool that needs approval requires `explanation` and `reason`, so a workflow that
-  leaves them out fails with a validation error (workflows built before these arguments existed
+  leaves them out fails with a validation error (workflows built before `explanation` existed
   break this way). Fill them in yourself. Telegram still labels them "written by the model,
   unverified", although here the workflow's author wrote them.
 
