@@ -253,7 +253,8 @@ def replication_pve(ops, jobs):
         "/nodes/node2/storage/tank/content": [{"volid": "tank:subvol-108-disk-0", "vmid": 108, "size": 1}],
     }
 
-    async def get(path, **params):
+    async def get(path, ops=False, **params):
+        assert ops or not path.endswith("/content"), "guest disks are listed only with the ops token"
         return data.get(params.get("type", path), [])
 
     async def guest(vmid):
