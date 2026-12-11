@@ -283,11 +283,15 @@ Usa `https://` una vez que configures `tls_cert` y `tls_key`. Cualquier cliente 
 ## Mensajes de aprobación en Telegram
 
 Cada solicitud llega como un mensaje con el destino, la acción, el comando o los cambios exactos en un
-bloque de código, el motivo que dio el modelo (marcado como no verificado), si se toma snapshot antes,
+bloque de código, qué hace (texto fijo en las herramientas fijas; en `guest_run_command` el modelo
+debe escribir una explicación, marcada como no verificada), el motivo que dio el modelo (marcado como
+no verificado), si se toma snapshot antes,
 cuándo vence, el token de cliente que la pidió y el nombre que la aplicación cliente declara de sí
 misma (lo que prueba quién es, es el token; el nombre de la aplicación es autodeclarado). Al apretar un
-botón se actualiza ese mismo mensaje (aprobado, rechazado, terminado o fallido, y por quién) y el
-resultado llega como respuesta a él. Todo lo que viene del modelo, de un guest o de un comando se
+botón se actualiza ese mismo mensaje (aprobado, rechazado, terminado o fallido, y por quién) y se
+quitan sus botones, para que una solicitud ya decidida no se pueda volver a apretar; el resultado llega
+como respuesta a él. Una solicitud vencida conserva sus botones hasta que alguien aprieta uno, y eso
+solo la marca como vencida. Todo lo que viene del modelo, de un guest o de un comando se
 escapa, así que no puede agregar formato ni enlaces.
 
 ## Exposición

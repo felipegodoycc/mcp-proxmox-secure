@@ -50,3 +50,18 @@ async def test_only_approvers_in_the_chat(chat: int, user: int, data: str, accep
         await t
     assert calls == ["answerCallbackQuery"]
     assert decisions == ([("abc", True)] if accepted else [])
+
+
+@pytest.mark.anyio
+async def test_buttons_removed_even_when_edit_fails() -> None:
+    tg = Telegram("t", 42, frozenset({7}))
+    calls = []
+
+    async def fake_call(method: str, **payload: object) -> None:
+        calls.append((method, payload.get("reply_markup")))
+        if method == "editMessageText":
+            raise RuntimeError("message is too long")
+
+    tg._call = fake_call  # type: ignore[method-assign]
+    await tg.edit(5, "x")
+    assert calls == [("editMessageText", None), ("editMessageReplyMarkup", {"inline_keyboard": []})]

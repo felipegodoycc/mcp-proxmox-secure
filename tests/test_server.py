@@ -49,7 +49,8 @@ async def test_change_waits_for_approval_then_snapshots_and_runs(ops) -> None:
 @pytest.mark.anyio
 async def test_rejected_action_never_runs(ops) -> None:
     async with Client(build(ops)) as c:
-        await c.call_tool("guest_run_command", {"vmid": 107, "command": "cat /etc/n8n.env", "reason": "user asked"})
+        args = {"command": "cat /etc/n8n.env", "explanation": "prints the n8n env file", "reason": "user asked"}
+        await c.call_tool("guest_run_command", {"vmid": 107, **args})
     action = ops.tg.asked[0]
     await ops.decide(action.id, False, "telegram:7:felipe")
     assert ops.ssh.ops_calls == []
@@ -281,11 +282,20 @@ async def test_storage_content_lists_volumes(ops) -> None:
 async def test_telegram_message_is_formatted_escaped_and_updated(ops) -> None:
     reason = 'stuck <a href="https://evil.example">click</a> & <b>now</b>'
     async with Client(build(ops)) as c:
-        await c.call_tool("guest_run_command", {"vmid": 107, "command": "echo '<i>' && true", "reason": reason})
+        await c.call_tool(
+            "guest_run_command",
+            {
+                "vmid": 107,
+                "command": "echo '<i>' && true",
+                "reason": reason,
+                "explanation": "prints <i> then runs true",
+            },
+        )
     a = ops.tg.asked[0]
     assert "<b>Approval needed</b>" in a.summary and "<pre>echo '&lt;i&gt;' &amp;&amp; true</pre>" in a.summary
     assert '&lt;a href="https://evil.example"&gt;click&lt;/a&gt; &amp; &lt;b&gt;now&lt;/b&gt;' in a.summary
     assert "<a " not in a.summary and "app: mcp " in a.summary  # client self-reported name shown
+    assert "<b>What it does</b> <i>(written by the model, unverified)</i>\nprints &lt;i&gt; then" in a.summary
 
     await ops.decide(a.id, True, "telegram:7:felipe", 99)
     assert [m for m, _ in ops.tg.edits] == [99, 99]
@@ -294,3 +304,12 @@ async def test_telegram_message_is_formatted_escaped_and_updated(ops) -> None:
 
     await ops.decide(a.id, True, "telegram:7:felipe", 99)  # pressed again
     assert "nothing ran" in ops.tg.edits[-1][1] and len(ops.ssh.ops_calls) == 1
+
+
+@pytest.mark.anyio
+async def test_fixed_tools_explain_themselves_and_run_command_needs_explanation(ops) -> None:
+    async with Client(build(ops)) as c:
+        await c.call_tool("guest_restart_service", {"vmid": 107, "unit": "n8n", "reason": "stuck worker"})
+        res = await c.call_tool("guest_run_command", {"vmid": 107, "command": "true", "reason": "user asked"})
+    assert "<b>What it does</b>\nStops and starts the service" in ops.tg.asked[0].summary
+    assert res.is_error and len(ops.tg.asked) == 1

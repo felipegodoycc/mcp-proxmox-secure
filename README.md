@@ -274,10 +274,13 @@ Use `https://` once you set `tls_cert` and `tls_key`. Any client that speaks Str
 ## Approval messages in Telegram
 
 Each request arrives as one message with the target, the action, the exact command or changes in a
-code block, the model's reason (marked as unverified), whether a snapshot is taken first, when it
+code block, what it does (fixed text for the fixed tools; for `guest_run_command` the model must
+write an explanation, marked as unverified), the model's reason (marked as unverified), whether a snapshot is taken first, when it
 expires, the client token that asked and the name the client application reports about itself (the
 token is what proves it; the application name is self-reported). Pressing a button updates that same
-message (approved, rejected, done or failed, and by whom) and the result arrives as a reply to it.
+message (approved, rejected, done or failed, and by whom) and removes its buttons, so a decided
+request cannot be pressed again; the result arrives as a reply to it. A request that expires keeps
+its buttons until someone presses one, which only marks it as expired.
 Everything that comes from the model, a guest or a command is escaped, so it cannot add formatting
 or links.
 

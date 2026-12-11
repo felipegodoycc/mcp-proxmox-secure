@@ -57,6 +57,15 @@ AUTO_SNAPSHOT_PREFIX = "mcpauto-"
 
 Lines = Annotated[int, Field(ge=1, le=2000, description="How many lines, newest last (1-2000).")]
 Reason = Annotated[str, Field(min_length=5, max_length=500, description="Why this is needed; shown to the approver.")]
+Explanation = Annotated[
+    str,
+    Field(
+        min_length=10,
+        max_length=1000,
+        description="Plain-language explanation of what the command does, part by part, and what it changes or"
+        " restarts, for a person deciding whether to approve it. Write it in the user's language.",
+    ),
+]
 Vmid = Annotated[int, Field(ge=100, le=999_999_999, description="Guest VMID.")]
 Node = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,63}$", description="Proxmox node name.")]
 HA_SID = re.compile(r"^(ct|vm):[0-9]+$")
@@ -179,10 +188,12 @@ class Ops:
         return f"task {upid}: {status.get('exitstatus')}"
 
     async def request(self, ctx: Context, tool: str, vmid: int, kind: str, params: dict[str, Any], reason: str,
-                      what: str, target: str | None = None, code: str | None = None) -> str:  # fmt: skip
+                      what: str, target: str | None = None, code: str | None = None,
+                      explain: str | None = None, explain_by_model: bool = False) -> str:  # fmt: skip
         """Queue an action and ask for approval in Telegram.
 
-        target describes a non-guest target (a node); code is shown verbatim (a command, changes).
+        target describes a non-guest target (a node); code is shown verbatim (a command, changes);
+        explain says what it does: fixed text from this server, or the model's when explain_by_model.
         """
         if target is None:
             try:
@@ -203,6 +214,9 @@ class Ops:
         ]
         if code:
             lines.append(f"<pre>{h(code)}</pre>")
+        if explain:
+            note = " <i>(written by the model, unverified)</i>" if explain_by_model else ""
+            lines += ["", f"<b>What it does</b>{note}", h(explain)]
         lines += [
             "",
             "<b>Reason</b> <i>(written by the model, unverified)</i>",
@@ -546,9 +560,11 @@ def build(ops: Ops) -> MCPServer:
 
     # ---- level 2: queued until a person approves in Telegram ----
 
-    def ssh_action(ctx: Context, tool: str, vmid: int, command: str, reason: str, what: str) -> Any:
+    def ssh_action(ctx: Context, tool: str, vmid: int, command: str, reason: str, what: str, explain: str,
+                   explain_by_model: bool = False) -> Any:  # fmt: skip
         ops.host(vmid)  # fail now, not after approval, if the guest has no SSH host
-        return ops.request(ctx, tool, vmid, "ssh", {"command": command}, reason, what, code=command)
+        return ops.request(ctx, tool, vmid, "ssh", {"command": command}, reason, what, code=command,
+                           explain=explain, explain_by_model=explain_by_model)  # fmt: skip
 
     @mcp.tool(annotations=IMPACT)
     async def guest_restart_service(ctx: Context, vmid: Vmid, unit: str, reason: Reason) -> str:
@@ -556,7 +572,15 @@ def build(ops: Ops) -> MCPServer:
         if not UNIT.match(unit):
             raise ToolError("invalid unit name")
         command = f"systemctl restart {shlex.quote(unit)} && systemctl status --no-pager --lines=5 {shlex.quote(unit)}"
-        return await ssh_action(ctx, "guest_restart_service", vmid, command, reason, f"restart service {unit}")
+        return await ssh_action(
+            ctx,
+            "guest_restart_service",
+            vmid,
+            command,
+            reason,
+            f"restart service {unit}",
+            "Stops and starts the service (a short outage), then shows its status and last lines.",
+        )
 
     @mcp.tool(annotations=IMPACT)
     async def guest_restart_container(ctx: Context, vmid: Vmid, container: str, reason: Reason) -> str:
@@ -565,7 +589,13 @@ def build(ops: Ops) -> MCPServer:
             raise ToolError("invalid container name")
         command = f"docker restart {shlex.quote(container)}"
         return await ssh_action(
-            ctx, "guest_restart_container", vmid, command, reason, f"restart Docker container {container}"
+            ctx,
+            "guest_restart_container",
+            vmid,
+            command,
+            reason,
+            f"restart Docker container {container}",
+            "Stops and starts the container (a short outage). Its image, volumes and settings stay the same.",
         )
 
     @mcp.tool(annotations=IMPACT)
@@ -577,19 +607,31 @@ def build(ops: Ops) -> MCPServer:
             "if [ -f /var/run/reboot-required ]; then echo 'REBOOT REQUIRED'; fi"
         )
         return await ssh_action(
-            ctx, "guest_upgrade_packages", vmid, command, reason, "upgrade packages (apt full-upgrade)"
+            ctx,
+            "guest_upgrade_packages",
+            vmid,
+            command,
+            reason,
+            "upgrade packages (apt full-upgrade)",
+            "Refreshes the package lists and installs every available update, which may add or remove packages."
+            " Config files you changed are kept. Services restart as packages require; it says if a reboot is needed.",
         )
 
     @mcp.tool(annotations=IMPACT)
     async def guest_run_command(
-        ctx: Context, vmid: Vmid, command: Annotated[str, Field(min_length=1, max_length=2000)], reason: Reason
+        ctx: Context,
+        vmid: Vmid,
+        command: Annotated[str, Field(min_length=1, max_length=2000)],
+        explanation: Explanation,
+        reason: Reason,
     ) -> str:
         """Request one shell command, run as root inside a guest. The approver sees the exact text.
 
         Use for anything the fixed tools do not cover, including reading a configuration file
         the user asked about. Needs human approval; returns an action id.
         """
-        return await ssh_action(ctx, "guest_run_command", vmid, command, reason, "run a command as root")
+        return await ssh_action(ctx, "guest_run_command", vmid, command, reason, "run a command as root",
+                                explanation, explain_by_model=True)  # fmt: skip
 
     @mcp.tool(annotations=IMPACT)
     async def guest_configure(ctx: Context, vmid: Vmid, changes: dict[str, str], reason: Reason) -> str:

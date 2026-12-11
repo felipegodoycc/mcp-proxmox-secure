@@ -136,12 +136,21 @@ class Telegram:
         await self._call("sendMessage", chat_id=self.chat_id, text=text[:4000], **payload)
 
     async def edit(self, message_id: int, text: str) -> None:
-        """Replace an approval message's text and remove its buttons. Best effort: failures are only logged."""
+        """Replace an approval message's text and remove its buttons. Best effort: failures are only logged.
+
+        editMessageText without reply_markup drops the inline keyboard. If the edit fails (e.g. the
+        text grew past Telegram's limit), the buttons are still removed so nobody presses them again.
+        """
         try:
             await self._call("editMessageText", chat_id=self.chat_id, message_id=message_id, text=text[:4000],
                              parse_mode="HTML", link_preview_options={"is_disabled": True})  # fmt: skip
         except Exception as e:
             log.warning("could not edit message %s: %s", message_id, e)
+            try:
+                await self._call("editMessageReplyMarkup", chat_id=self.chat_id, message_id=message_id,
+                                 reply_markup={"inline_keyboard": []})  # fmt: skip
+            except Exception as e2:
+                log.warning("could not remove buttons from message %s: %s", message_id, e2)
 
     async def poll(self, on_decision: Decision) -> None:
         """Long-poll button presses forever; hand valid ones to on_decision(action_id, approved, approver, msg id)."""
