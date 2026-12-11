@@ -16,7 +16,7 @@ role MCPOps "VM.PowerMgmt,VM.Snapshot,VM.Snapshot.Rollback"
 
 pveum user add mcp@pve --comment "mcp-proxmox-secure (API tokens only, no password)" 2>/dev/null || true
 pveum acl modify / -user mcp@pve -role MCPRead
-pveum acl modify /vms -user mcp@pve -role MCPOps
+pveum acl modify /vms -user mcp@pve -role MCPRead,MCPOps
 
 for t in read ops; do
 	if pveum user token list mcp@pve --output-format json | grep -q "\"tokenid\":\"$t\""; then
