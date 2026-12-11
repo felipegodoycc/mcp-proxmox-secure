@@ -229,6 +229,32 @@ else
 fi
 is_ops() { local v; for v in "${ops[@]}"; do [[ $v == "$1" ]] && return 0; done; return 1; }
 
+# VMs are reached through the QEMU guest agent: without it the node has no way in, so it cannot install it either.
+no_agent=()
+for vmid in "${chosen[@]}"; do
+	[[ ${g_type[$vmid]} == qemu ]] || continue
+	on_node "${g_node[$vmid]}" qm guest cmd "$vmid" ping &>/dev/null || no_agent+=("$vmid")
+done
+if ((${#no_agent[@]})); then
+	echo
+	echo "These VMs have no QEMU guest agent running, so they cannot be paired yet: ${no_agent[*]}"
+	enable=no
+	ask "Turn on the agent option in their Proxmox config now (qm set --agent enabled=1; no reboot)? (yes/no)" enable no
+	for vmid in "${no_agent[@]}"; do
+		if [[ $enable == yes ]]; then on_node "${g_node[$vmid]}" qm set "$vmid" --agent enabled=1 >/dev/null && echo "  $vmid: agent option on"; fi
+	done
+	cat <<EOF
+  For each of them:$([[ $enable == yes ]] || printf '\n    on its node:      qm set <vmid> --agent enabled=1')
+    inside the VM:    apt install -y qemu-guest-agent && systemctl enable --now qemu-guest-agent
+    then:             qm reboot <vmid>   (from Proxmox, not from inside: it adds the agent's device)
+  and run this installer again to pair them. Going on with the others.
+EOF
+	keep=()
+	for vmid in "${chosen[@]}"; do [[ " ${no_agent[*]} " == *" $vmid "* ]] || keep+=("$vmid"); done
+	chosen=("${keep[@]}")
+	((${#chosen[@]})) || die "no guest left to pair"
+fi
+
 echo
 if [[ $server == lxc ]]; then
 	echo "MCP server:         LXC $ct at $mcp_ip ($( ((new_ct)) && echo "new, on $local_node" || echo existing); HA: $ha; replication: $replicate_to)"

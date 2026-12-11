@@ -53,6 +53,10 @@ exec) # pct exec <vmid> -- bash -c <script> | pct exec <vmid> -- tar ... (reads 
   if [[ $4 == bash ]]; then VMID=$2 exec guest "$6"; else cat "$STATE/ct-config.tgz"; fi ;;
 esac""",
     "qm": r"""
+case $1 in
+guest) if [[ $2 == cmd ]]; then [[ -f $STATE/no-agent-$3 ]] && exit 2; exit 0; fi ;;
+set) echo "qm $*" >>"$LOG"; exit 0 ;;
+esac
 out=$(VMID=$3 guest "${9}")  # qm guest exec <vmid> --timeout 600 -- bash -c <script>
 perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$out"
 """,
@@ -314,3 +318,13 @@ def test_new_lxc_storage_must_exist_on_the_node(env, tmp_path):
         stdin=subprocess.DEVNULL,
     )
     assert r.returncode != 0 and "--ct-storage must be one of: tank, local" in r.stderr
+
+
+def test_vm_without_guest_agent_is_skipped_with_instructions(env, tmp_path):
+    (tmp_path / "no-agent-105").touch()
+    r = run(env, tmp_path / "cfg", "--guests", "103,105", "--ops-guests", "none")
+    assert r.returncode == 0, r.stderr
+    assert "no QEMU guest agent running, so they cannot be paired yet: 105" in r.stdout
+    assert "apt install -y qemu-guest-agent" in r.stdout
+    assert set(tomllib.loads((tmp_path / "cfg/config.toml").read_text())["guests"]) == {"103"}
+    assert "qm set" not in Path(env["LOG"]).read_text()  # unattended: config left alone
