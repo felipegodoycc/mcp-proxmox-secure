@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Docs: the LXC with HA is the official installation; the node, Docker Compose, local process and manual setups moved to `docs/other-install-methods.md` (and `.es.md`).
 - Docs: README (English and Spanish) opens with a diagram of the read and change paths (`docs/img/flow.svg`, `docs/img/flow.es.svg`), replacing the Mermaid chart.
 - Docs: the Home Assistant user must be an administrator (logs and Supervisor actions return 401 otherwise).
 - Home Assistant: `ha_core_log` is replaced by `ha_log` (Core, Supervisor, host or one app), read through `/api/hassio/<source>/logs`; `/api/error_log` no longer exists in current Home Assistant (HTTP 404).
