@@ -26,7 +26,7 @@ Options:
   --server lxc|node|none     where the server runs (default: ask)
   --ct VMID                  with --server lxc: the LXC to use; created if it does not exist (default: ask)
   --ct-ip CIDR, --ct-gw IP   new LXC: static address (e.g. 192.0.2.70/24) and gateway
-  --ct-bridge BR, --ct-storage S   new LXC: network bridge (default vmbr0) and root disk storage (default local-zfs)
+  --ct-bridge BR, --ct-storage S   new LXC: network bridge and root disk storage (default: ask, from this node's)
   --ha yes|no                with --server lxc: add the LXC to HA (default: ask)
   --replicate-to NODE|none   with --server lxc: ZFS replication of the LXC to that node (default: ask)
   --mcp-ip IP                with --server none: address the server reaches guests from
@@ -166,8 +166,19 @@ if [[ $server == lxc ]]; then
 		valid ct_ip "^$ipv4/([0-9]|[12][0-9]|3[0-2])\$" "an IPv4 address with its prefix length, e.g. 192.168.1.70/24" \
 			"Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)"
 		valid ct_gw "^$ipv4\$" "an IPv4 address, e.g. 192.168.1.1" "Gateway"
-		[[ -n $ct_bridge ]] || { ct_bridge=vmbr0; ask "Network bridge" ct_bridge vmbr0; }
-		[[ -n $ct_storage ]] || { ct_storage=local-zfs; ask "Storage for its disk (ZFS, to replicate it)" ct_storage local-zfs; }
+		# offer only what exists on this node: active storages for container disks (ZFS first, it can be replicated)
+		mapfile -t storages < <(pvesh get "/nodes/$local_node/storage" --content rootdir --enabled 1 --output-format json |
+			json 'for (sort { ($b->{type} eq "zfspool") <=> ($a->{type} eq "zfspool") || $a->{storage} cmp $b->{storage} }
+				grep { $_->{active} } @{decode_json($_)}) { print "$_->{storage} ($_->{type})\n" }')
+		mapfile -t bridges < <(pvesh get "/nodes/$local_node/network" --type any_bridge --output-format json |
+			json 'print "$_->{iface}\n" for sort { $a->{iface} cmp $b->{iface} } @{decode_json($_)}')
+		((${#storages[@]})) || die "no active storage for container disks on $local_node"
+		((${#bridges[@]})) || die "no network bridge on $local_node"
+		names=$(printf '%s\n' "${storages[@]%% *}" | paste -sd'|')
+		[[ -n $ct_bridge ]] || { ct_bridge=${bridges[0]}; ask "Network bridge (${bridges[*]})" ct_bridge "${bridges[0]}"; }
+		valid ct_bridge "^($(printf '%s\n' "${bridges[@]}" | paste -sd'|'))\$" "one of: ${bridges[*]}" "Network bridge" "${bridges[0]}"
+		[[ -n $ct_storage ]] || { ct_storage=${storages[0]%% *}; ask "Storage for its disk: ${storages[*]}" ct_storage "$ct_storage"; }
+		valid ct_storage "^($names)\$" "one of: ${names//|/, }" "Storage for its disk" "${storages[0]%% *}"
 		mcp_ip=${ct_ip%/*}
 	fi
 	[[ -n $ha ]] || { ha=yes; ask "Add the LXC to HA, so it restarts on another node if its node fails? (yes/no)" ha yes; }

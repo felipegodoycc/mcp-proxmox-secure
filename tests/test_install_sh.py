@@ -24,6 +24,9 @@ case "$2" in
   [[ -f $STATE/ct110 ]] && echo ',{"vmid":110,"type":"lxc","node":"nodo2","status":"running","name":"mcp"}'
   echo ']' ;;
 /cluster/nextid) echo 110 ;;
+/nodes/nodo1/storage) echo '[{"storage":"local","type":"dir","active":1},{"storage":"tank","type":"zfspool","active":1},
+  {"storage":"nfs","type":"nfs","active":0}]' ;;
+/nodes/nodo1/network) echo '[{"iface":"vmbr1"},{"iface":"vmbr0"}]' ;;
 esac""",
     "pveum": r"""
 echo "pveum $*" >>"$LOG"
@@ -141,7 +144,7 @@ def ct_config(tmp_path):
 
 def test_server_in_new_lxc_then_rerun_reads_config_from_it(env, tmp_path):
     lxc = [str(REPO / "pve/install.sh"), "--server", "lxc", "--ct", "110", "--yes", "--ha", "yes"]
-    new = ["--ct-ip", "192.0.2.70/24", "--ct-gw", "192.0.2.1", "--ct-storage", "local-zfs", "--ct-bridge", "vmbr0"]
+    new = ["--ct-ip", "192.0.2.70/24", "--ct-gw", "192.0.2.1", "--ct-storage", "tank", "--ct-bridge", "vmbr0"]
     tg = ["--telegram-chat-id", "-100", "--telegram-approver", "42"]
     r = subprocess.run(
         [*lxc, *new, *tg, "--replicate-to", "nodo2", "--guests", "103", "--ops-guests", "103"],
@@ -229,7 +232,7 @@ def test_asks_again_for_an_ip_without_prefix(env, tmp_path):
             "--ct-bridge",
             "vmbr0",
             "--ct-storage",
-            "local-zfs",
+            "tank",
             "--ha",
             "no",
             "--replicate-to",
@@ -283,3 +286,31 @@ def test_rejects_ip_without_prefix_when_unattended(env, tmp_path):
         stdin=subprocess.DEVNULL,
     )
     assert r.returncode != 0 and "--ct-ip must be an IPv4 address with its prefix length" in r.stderr
+
+
+def test_new_lxc_storage_must_exist_on_the_node(env, tmp_path):
+    r = subprocess.run(
+        [
+            str(REPO / "pve/install.sh"),
+            "--server",
+            "lxc",
+            "--ct",
+            "110",
+            "--ct-ip",
+            "192.0.2.70/24",
+            "--ct-gw",
+            "192.0.2.1",
+            "--ct-storage",
+            "local-zfs",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+            "--yes",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode != 0 and "--ct-storage must be one of: tank, local" in r.stderr
