@@ -692,3 +692,27 @@ def test_add_client_creates_one_more_named_token(env, tmp_path):
     clients = tomllib.loads((out / "config.toml").read_text())["clients"]
     assert set(clients) == {"claude-code", "codex"} and clients["codex"] != old
     assert run(env, out, "--guests", "none", "--add-client", "Bad Name").returncode != 0
+
+
+def test_homeassistant_is_opt_in_kept_and_removable(env, tmp_path):
+    out = tmp_path / "cfg"
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert "homeassistant" not in tomllib.loads((out / "config.toml").read_text())
+    token = tmp_path / "ha-token"
+    token.write_text("ha-secret\n")
+    ha = ("--homeassistant", "http://192.0.2.30:8123/", "--ha-token-file", str(token), "--ha-vmid", "101")
+    r = run(env, out, "--guests", "none", *ha)
+    assert r.returncode == 0, r.stderr
+    cfg = tomllib.loads((out / "config.toml").read_text())
+    assert cfg["homeassistant"] == {
+        "url": "http://192.0.2.30:8123",
+        "token_file": "/etc/mcp-proxmox-secure/secrets/homeassistant-token",
+        "vmid": 101,
+    }
+    assert (out / "secrets/homeassistant-token").read_text() == "ha-secret\n"
+    assert run(env, out, "--guests", "none").returncode == 0  # a later run keeps it
+    assert tomllib.loads((out / "config.toml").read_text())["homeassistant"]["vmid"] == 101
+    assert run(env, out, "--guests", "none", "--homeassistant", "not a url").returncode != 0
+    assert run(env, out, "--guests", "none", "--homeassistant", "none").returncode == 0
+    assert "homeassistant" not in tomllib.loads((out / "config.toml").read_text())
+    assert not (out / "secrets/homeassistant-token").exists()

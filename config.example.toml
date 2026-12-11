@@ -43,6 +43,13 @@ retention_days = 3           # automatic "mcpauto-*" snapshots older than this a
 # [nodes.hosts]
 # node1 = "192.0.2.10"
 
+# Optional Home Assistant OS (installer option --homeassistant URL): the REST API with a long-lived
+# access token of a dedicated user. vmid is the Home Assistant VM: it gets a snapshot before each change.
+# [homeassistant]
+# url = "http://192.0.2.30:8123"
+# token_file = "/etc/mcp-proxmox-secure/secrets/homeassistant-token"
+# vmid = 101
+
 # Guests reachable over SSH. Guests not listed here still work with the Proxmox API tools.
 [guests.101]
 host = "192.0.2.21"

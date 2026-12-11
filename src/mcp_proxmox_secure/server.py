@@ -40,6 +40,7 @@ from starlette.routing import Mount
 from . import approvals
 from .approvals import Action, Store, Telegram
 from .config import Config
+from .ha import HA, HAError
 from .pve import PVE, PVEError
 from .redact import redact
 from .ssh import SSH
@@ -148,8 +149,10 @@ class Audit:
 class Ops:
     """Shared state and the logic behind the tools."""
 
-    def __init__(self, cfg: Config, pve: PVE, ssh: SSH, store: Store, telegram: Telegram, audit: Audit) -> None:
+    def __init__(self, cfg: Config, pve: PVE, ssh: SSH, store: Store, telegram: Telegram, audit: Audit,
+                 ha: HA | None = None) -> None:  # fmt: skip
         self.cfg, self.pve, self.ssh, self.store, self.tg, self.audit = cfg, pve, ssh, store, telegram, audit
+        self.ha = ha
         self.node_poll_s, self.node_poll_max = 60, 180  # watch a node cycle for up to 3 hours
         self._watchers: set[asyncio.Task[None]] = set()
         self._messages: dict[str, int] = {}  # action id -> its Telegram approval message, for replies
@@ -203,7 +206,7 @@ class Ops:
                 raise ToolError(str(e)) from e
             kind_name = "CT" if g["type"] == "lxc" else "VM"
             target = f"{kind_name} {vmid} · {g.get('name', '?')} · on {g['node']} ({g.get('status')})"
-        snapshot = kind == "ssh" and self.cfg.guests[vmid].snapshot_before_changes
+        snapshot = self.snapshots(kind, vmid)
         ttl = self.cfg.approval_ttl_minutes
         client = self.client(ctx)
         app = self.client_app(ctx)
@@ -337,6 +340,8 @@ class Ops:
             g = await self.pve.guest(a.vmid)
             await self.pve.post(f"/nodes/{g['node']}/replication/{a.params['id']}/schedule_now")
             return f"replication job {a.params['id']} scheduled to run now; check replication_status"
+        if a.kind == "ha":
+            return await self.execute_ha(a)
         path = await self.pve.guest_path(a.vmid)
         if a.kind == "guest_config":
             config = await self.pve.get(f"{path}/config")
@@ -368,24 +373,60 @@ class Ops:
         if a.kind != "ssh":
             raise ValueError(f"unknown action kind {a.kind}")
         lines = []
-        if self.cfg.guests[a.vmid].snapshot_before_changes:
-            name = AUTO_SNAPSHOT_PREFIX + a.id
-            upid = await self.pve.post(f"{path}/snapshot", snapname=name, description=f"before action {a.id}")
-            status = await self.pve.wait_task(upid)
-            if status.get("exitstatus") != "OK":
-                return f"FAILED: snapshot {name} failed ({status.get('exitstatus')}); the command did not run"
-            lines.append(f"snapshot {name} taken")
+        if self.snapshots(a.kind, a.vmid):
+            ok, note = await self.snapshot_first(a)
+            if not ok:
+                return note
+            lines.append(note)
         res = await self.ssh.ops(self.host(a.vmid), a.params["command"])
         lines.append(f"exit code {res.exit_code}")
         lines.append(redact(res.output))
         text = "\n".join(lines)
         return text if res.exit_code == 0 else f"FAILED: {text}"
 
+    def snapshots(self, kind: str, vmid: int) -> bool:
+        """Whether an approved action of this kind takes a snapshot of the guest first."""
+        if kind == "ha":
+            g = self.cfg.guests.get(vmid)
+            return bool(vmid) and (g is None or g.snapshot_before_changes)
+        return kind == "ssh" and self.cfg.guests[vmid].snapshot_before_changes
+
+    async def snapshot_first(self, a: Action) -> tuple[bool, str]:
+        path = await self.pve.guest_path(a.vmid)
+        name = AUTO_SNAPSHOT_PREFIX + a.id
+        upid = await self.pve.post(f"{path}/snapshot", snapname=name, description=f"before action {a.id}")
+        status = await self.pve.wait_task(upid)
+        if status.get("exitstatus") != "OK":
+            return False, f"FAILED: snapshot {name} failed ({status.get('exitstatus')}); nothing else ran"
+        return True, f"snapshot {name} taken"
+
+    async def execute_ha(self, a: Action) -> str:
+        if self.ha is None:
+            return "FAILED: Home Assistant is not configured on this server"
+        lines = []
+        if self.snapshots(a.kind, a.vmid):
+            ok, note = await self.snapshot_first(a)
+            if not ok:
+                return note
+            lines.append(note)
+        p = a.params
+        try:
+            result = await self.ha.call(p["domain"], p["service"], p["data"])
+        except HAError as e:
+            if p.get("reconnects"):  # Core or the OS restarts as part of the action and drops the connection
+                lines.append(f"connection closed while it ran ({e}); this is expected, check ha_status in a minute")
+                return "\n".join(lines)
+            return "FAILED: " + "\n".join([*lines, str(e)])
+        lines.append(f"{p['domain']}.{p['service']}: OK")
+        if result:
+            lines.append(redact(json.dumps(result, default=str))[:1500])
+        return "\n".join(lines)
+
     async def prune_snapshots(self) -> None:
         """Hourly: delete this server's own automatic snapshots older than the retention period."""
         while True:
             cutoff = time.time() - self.cfg.snapshot_retention_days * 86400
-            for vmid in self.cfg.guests:
+            for vmid in {*self.cfg.guests, *([self.cfg.ha_vmid] if self.cfg.ha_vmid else [])}:
                 try:
                     path = await self.pve.guest_path(vmid)
                     for s in await self.pve.get(f"{path}/snapshot"):
@@ -853,7 +894,167 @@ def build(ops: Ops) -> MCPServer:
         return dump({"id": a.id, "status": a.status, "vmid": a.vmid, "kind": a.kind, "params": a.params,
                      "approver": a.approver, "result": a.result})  # fmt: skip
 
+    if ops.ha is not None:
+        ha_tools(mcp, ops)
     return mcp
+
+
+APP_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+UPDATE_ENTITY = re.compile(r"^update\.[a-z0-9_]{1,128}$")
+UPDATE_FEATURE_BACKUP = 8  # UpdateEntityFeature.BACKUP
+
+
+def ha_tools(mcp: MCPServer, ops: Ops) -> None:
+    """Home Assistant OS through its REST API: reads, and a closed list of actions after approval."""
+    ha = ops.ha
+    assert ha is not None
+    vmid = ops.cfg.ha_vmid or 0
+    target = f"Home Assistant · VM {vmid}" if vmid else "Home Assistant"
+
+    async def get(ctx: Context, tool: str, path: str, text: bool = False) -> Any:
+        try:
+            data = await (ha.text(path) if text else ha.get(path))
+        except HAError as e:
+            raise ToolError(str(e)) from e
+        ops.audit.write(client=ops.client(ctx), tool=tool, level=0)
+        return data
+
+    async def hassio(ctx: Context, new: str, old: str) -> tuple[str, bool]:
+        """Supervisor actions were renamed from add-on to app; use whichever this Home Assistant has."""
+        services = await get(ctx, "ha_services", "/api/services")
+        names = next((d.get("services", {}) for d in services if d.get("domain") == "hassio"), {})
+        if new in names:
+            return new, True
+        if old in names:
+            return old, False
+        raise ToolError("this Home Assistant has no Supervisor actions (hassio); is it Home Assistant OS?")
+
+    def request(ctx: Context, tool: str, service: str, data: dict[str, Any], reason: str, what: str,
+                explanation: str, fixed: str, reconnects: bool = False) -> Any:  # fmt: skip
+        domain, _, name = service.partition(".")
+        params = {"domain": domain, "service": name, "data": data, "reconnects": reconnects}
+        code = f"{service}\n{json.dumps(data, indent=1, sort_keys=True)}"
+        return ops.request(ctx, tool, vmid, "ha", params, reason, what, target=target, code=code,
+                           explanation=explanation, fixed=fixed)  # fmt: skip
+
+    @mcp.tool(annotations=READ)
+    async def ha_status(ctx: Context) -> str:
+        """Home Assistant version, state (RUNNING, NOT_RUNNING...), safe and recovery mode."""
+        cfg = await get(ctx, "ha_status", "/api/config")
+        keys = ("version", "state", "safe_mode", "recovery_mode", "time_zone", "location_name")
+        return redact(json.dumps({k: cfg.get(k) for k in keys}, indent=1))
+
+    @mcp.tool(annotations=READ)
+    async def ha_updates(ctx: Context, available_only: bool = False) -> str:
+        """Update entities: installed and latest version of Core, Supervisor, OS, apps (add-ons) and others."""
+        states = await get(ctx, "ha_updates", "/api/states")
+        rows = []
+        for s in states:
+            if not str(s.get("entity_id", "")).startswith("update.") or (available_only and s.get("state") != "on"):
+                continue
+            at = s.get("attributes", {})
+            rows.append({
+                "entity_id": s["entity_id"],
+                "name": at.get("title") or at.get("friendly_name"),
+                "update_available": s.get("state") == "on",
+                "installed": at.get("installed_version"),
+                "latest": at.get("latest_version"),
+                "in_progress": at.get("in_progress"),
+                "skipped": at.get("skipped_version"),
+                "backup_supported": bool((at.get("supported_features") or 0) & UPDATE_FEATURE_BACKUP),
+                "release_url": at.get("release_url"),
+            })  # fmt: skip
+        return redact(json.dumps(sorted(rows, key=lambda r: r["entity_id"]), indent=1))
+
+    @mcp.tool(annotations=READ)
+    async def ha_core_log(
+        ctx: Context,
+        lines: Annotated[int, Field(ge=1, le=2000)] = 200,
+        contains: Annotated[str | None, Field(max_length=100)] = None,
+    ) -> str:
+        """Last lines of the Home Assistant Core log (errors and warnings since the last start), optionally filtered.
+
+        App (add-on) and Supervisor logs are not available through this API.
+        """
+        out = (await get(ctx, "ha_core_log", "/api/error_log", text=True)).splitlines()
+        if contains:
+            out = [line for line in out if contains.lower() in line.lower()]
+        return redact("\n".join(out[-lines:]))
+
+    @mcp.tool(annotations=IMPACT)
+    async def ha_update_install(
+        ctx: Context,
+        entity_id: Annotated[str, Field(description="An update entity from ha_updates, e.g. update.x_update.")],
+        explanation: Explanation,
+        reason: Reason,
+        backup: Annotated[bool, Field(description="Home Assistant backup first, where the entity supports it.")] = True,
+    ) -> str:
+        """Request installing the latest version of one update entity (Core, OS, an app...). Needs human approval."""
+        if not UPDATE_ENTITY.match(entity_id):
+            raise ToolError("entity_id must be an update entity, e.g. update.home_assistant_core_update")
+        state = next((s for s in await get(ctx, "ha_updates", "/api/states") if s.get("entity_id") == entity_id), None)
+        if state is None:
+            raise ToolError(f"{entity_id} does not exist; see ha_updates")
+        at = state.get("attributes", {})
+        if state.get("state") != "on":
+            raise ToolError(f"{entity_id} has no update available (installed {at.get('installed_version')})")
+        backup = backup and bool((at.get("supported_features") or 0) & UPDATE_FEATURE_BACKUP)
+        name = at.get("title") or at.get("friendly_name") or entity_id
+        what = f"update {name}: {at.get('installed_version')} → {at.get('latest_version')}"
+        fixed = (
+            "Home Assistant downloads and installs this update"
+            + (", after a Home Assistant backup" if backup else "")
+            + ". Core and OS updates restart Home Assistant (OS updates reboot the VM): a few minutes without it."
+        )
+        data = {"entity_id": entity_id, **({"backup": True} if backup else {})}
+        reconnects = entity_id.endswith(("_core_update", "_operating_system_update", "_supervisor_update"))
+        return await request(ctx, "ha_update_install", "update.install", data, reason, what, explanation, fixed,
+                             reconnects)  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def ha_app_restart(
+        ctx: Context,
+        app: Annotated[str, Field(description="App (add-on) slug, e.g. core_mosquitto.")],
+        explanation: Explanation,
+        reason: Reason,
+    ) -> str:
+        """Request a restart of one Home Assistant app (add-on). Needs human approval."""
+        if not APP_SLUG.match(app):
+            raise ToolError("invalid app slug")
+        service, new = await hassio(ctx, "app_restart", "addon_restart")
+        fixed = "Stops and starts the app (a short outage of what it provides). Its configuration stays the same."
+        return await request(ctx, "ha_app_restart", f"hassio.{service}", {"app" if new else "addon": app}, reason,
+                             f"restart app {app}", explanation, fixed)  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def ha_restart(ctx: Context, explanation: Explanation, reason: Reason) -> str:
+        """Request a restart of Home Assistant Core (not the VM; see guest_power for that). Needs human approval."""
+        fixed = "Restarts Home Assistant Core: automations and the UI are unavailable for about a minute."
+        return await request(ctx, "ha_restart", "homeassistant.restart", {}, reason, "restart Home Assistant Core",
+                             explanation, fixed, reconnects=True)  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def ha_backup(
+        ctx: Context,
+        explanation: Explanation,
+        reason: Reason,
+        apps: Annotated[list[str], Field(max_length=50, description="App slugs to include too.")] = [],  # noqa: B006
+        name: Annotated[str | None, Field(pattern=r"^[A-Za-z0-9 _.:-]{1,64}$")] = None,
+    ) -> str:
+        """Request a partial Home Assistant backup: its settings, plus the apps listed. Needs human approval."""
+        if any(not APP_SLUG.match(a) for a in apps):
+            raise ToolError("invalid app slug")
+        _, new = await hassio(ctx, "app_restart", "addon_restart")  # the same release renamed addons to apps
+        data: dict[str, Any] = {"homeassistant": True, **({"name": name} if name else {})}
+        if apps:
+            data["apps" if new else "addons"] = apps
+        fixed = (
+            "Creates a backup of the Home Assistant configuration"
+            + (" and the listed apps" if apps else "")
+            + (", stored where Home Assistant keeps backups. Nothing is stopped.")
+        )
+        return await request(ctx, "ha_backup", "hassio.backup_partial", data, reason, "partial backup", explanation,
+                             fixed)  # fmt: skip
 
 
 def app(ops: Ops) -> BearerAuth:
@@ -870,6 +1071,8 @@ def app(ops: Ops) -> BearerAuth:
                 t.cancel()
             await ops.pve.aclose()
             await ops.tg.aclose()
+            if ops.ha is not None:
+                await ops.ha.aclose()
 
     inner = Starlette(routes=[Mount("/", app=mcp.streamable_http_app(host=ops.cfg.listen_host))], lifespan=lifespan)
     return BearerAuth(inner, ops.cfg.clients)

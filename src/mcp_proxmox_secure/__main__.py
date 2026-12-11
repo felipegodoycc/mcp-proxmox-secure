@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from . import config
     from .approvals import Store, Telegram
+    from .ha import HA
     from .pve import PVE
     from .server import Audit, Ops, app
     from .ssh import SSH
@@ -45,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         Store(cfg.state_db),
         Telegram(cfg.telegram_bot_token, cfg.telegram_chat_id, cfg.telegram_approvers),
         Audit(cfg.audit_log),
+        HA(cfg.ha_url, cfg.ha_token, cfg.ha_verify) if cfg.ha_url and cfg.ha_token else None,
     )
     uvicorn.run(
         app(ops),
