@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="860" viewBox="0 0 1280 860" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1220"/><stop offset="1" stop-color="#151c33"/></linearGradient>
+    <linearGradient id="srv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#5b3fd6"/></linearGradient>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#cbd5e1"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#34d399"/></marker>
+    <marker id="y" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#fbbf24"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#f87171"/></marker>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity=".35"/></filter>
+  </defs>
+  <rect width="1280" height="860" rx="24" fill="url(#bg)"/>
+  <text x="48" y="64" font-size="28" font-weight="700" fill="#f8fafc">How a request flows</text>
+  <text x="48" y="94" font-size="16" fill="#94a3b8">Reads run on their own. Changes wait until you approve them in Telegram.</text>
+
+  <!-- clients -->
+  <g filter="url(#sh)">
+    <rect x="48" y="330" width="200" height="216" rx="16" fill="#1e293b" stroke="#334155"/>
+  </g>
+  <text x="148" y="364" text-anchor="middle" font-size="17" font-weight="700" fill="#f8fafc">MCP clients</text>
+  <g font-size="14" fill="#e2e8f0" text-anchor="middle">
+    <rect x="72" y="380" width="152" height="30" rx="15" fill="#0f172a" stroke="#475569"/><text x="148" y="400">Claude Code</text>
+    <rect x="72" y="418" width="152" height="30" rx="15" fill="#0f172a" stroke="#475569"/><text x="148" y="438">Codex</text>
+    <rect x="72" y="456" width="152" height="30" rx="15" fill="#0f172a" stroke="#475569"/><text x="148" y="476">n8n</text>
+    <rect x="72" y="494" width="152" height="30" rx="15" fill="#0f172a" stroke="#475569"/><text x="148" y="514">your agents</text>
+  </g>
+
+  <!-- client <-> server -->
+  <path d="M254 412 H334" stroke="#cbd5e1" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+  <text x="295" y="400" text-anchor="middle" font-size="12" fill="#cbd5e1">bearer token</text>
+  <text x="295" y="384" text-anchor="middle" font-size="11" fill="#64748b">one per client</text>
+  <path d="M334 470 H256" stroke="#cbd5e1" stroke-width="2.5" fill="none" stroke-dasharray="6 5" marker-end="url(#a)"/>
+  <text x="295" y="492" text-anchor="middle" font-size="12" fill="#cbd5e1">result</text>
+
+  <!-- server -->
+  <g filter="url(#sh)"><rect x="340" y="306" width="226" height="264" rx="18" fill="url(#srv)"/></g>
+  <text x="453" y="344" text-anchor="middle" font-size="19" font-weight="700" fill="#fff">mcp-proxmox-secure</text>
+  <text x="453" y="366" text-anchor="middle" font-size="13" fill="#e0d9ff">LXC with HA · LAN only</text>
+  <g font-size="13" fill="#fff">
+    <rect x="356" y="386" width="194" height="40" rx="10" fill="#ffffff" fill-opacity=".14"/><text x="370" y="411">Check the client&#x27;s token</text>
+    <rect x="356" y="436" width="194" height="40" rx="10" fill="#ffffff" fill-opacity=".14"/><text x="370" y="461">Check the tool&#x27;s level</text>
+    <rect x="356" y="486" width="194" height="40" rx="10" fill="#ffffff" fill-opacity=".14"/><text x="370" y="511">Write the audit line</text>
+  </g>
+  <text x="453" y="552" text-anchor="middle" font-size="12" fill="#e0d9ff">Telegram long polling</text>
+
+  <!-- server -> lanes -->
+  <path d="M570 380 C 590 380, 580 266, 604 266" stroke="#34d399" stroke-width="3" fill="none" marker-end="url(#g)"/>
+  <path d="M570 500 C 590 500, 580 590, 604 590" stroke="#fbbf24" stroke-width="3" fill="none" marker-end="url(#y)"/>
+
+  <!-- READ lane -->
+  <rect x="608" y="124" width="624" height="276" rx="18" fill="#34d399" fill-opacity=".07" stroke="#34d399" stroke-opacity=".55"/>
+  <rect x="632" y="144" width="72" height="26" rx="13" fill="#34d399"/>
+  <text x="646" y="162" font-size="13" font-weight="800" fill="#052e1c" letter-spacing="1">READ</text>
+  <text x="718" y="162" font-size="14" fill="#a7f3d0">runs right away, no approval</text>
+  <g font-size="15" font-weight="600" fill="#f8fafc">
+    <rect x="632" y="188" width="300" height="60" rx="12" fill="#0f172a" stroke="#1f5f4a"/><text x="652" y="214">Proxmox API</text>
+    <rect x="632" y="258" width="300" height="60" rx="12" fill="#0f172a" stroke="#1f5f4a"/><text x="652" y="284">Guest over SSH: mcp-read</text>
+    <rect x="632" y="328" width="300" height="60" rx="12" fill="#0f172a" stroke="#1f5f4a"/><text x="652" y="354">Home Assistant API</text>
+  </g>
+  <g font-size="13" fill="#94a3b8">
+    <text x="652" y="234">read-only token</text><text x="652" y="304">fixed list of read commands</text><text x="652" y="374">status, updates, logs</text>
+  </g>
+  <path d="M940 288 H972" stroke="#34d399" stroke-width="2.5" fill="none" marker-end="url(#g)"/>
+  <rect x="980" y="218" width="228" height="140" rx="14" fill="#0f172a" stroke="#1f5f4a"/>
+  <g font-size="14" fill="#e2e8f0">
+    <text x="1000" y="252">Secrets in the output</text><text x="1000" y="272" fill="#a7f3d0" font-weight="600">are redacted</text>
+    <text x="1000" y="308">The answer goes straight</text><text x="1000" y="328" fill="#a7f3d0" font-weight="600">back to the assistant</text>
+  </g>
+
+  <!-- CHANGE lane -->
+  <rect x="608" y="424" width="624" height="376" rx="18" fill="#fbbf24" fill-opacity=".06" stroke="#fbbf24" stroke-opacity=".55"/>
+  <rect x="632" y="444" width="94" height="26" rx="13" fill="#fbbf24"/>
+  <text x="646" y="462" font-size="13" font-weight="800" fill="#3b2a00" letter-spacing="1">CHANGE</text>
+  <text x="740" y="462" font-size="14" fill="#fde68a">only after you approve it</text>
+
+  <rect x="632" y="490" width="176" height="130" rx="12" fill="#0f172a" stroke="#6b5414"/>
+  <text x="648" y="518" font-size="15" font-weight="700" fill="#fde68a">1  Queued</text>
+  <g font-size="13" fill="#cbd5e1"><text x="648" y="546">exact command</text><text x="648" y="566">+ model&#x27;s explanation</text><text x="648" y="600" fill="#94a3b8">expires in 15 min</text></g>
+
+  <path d="M812 555 H836" stroke="#fbbf24" stroke-width="2.5" fill="none" marker-end="url(#y)"/>
+
+  <!-- phone -->
+  <g filter="url(#sh)"><rect x="842" y="482" width="182" height="226" rx="22" fill="#020617" stroke="#475569" stroke-width="2"/></g>
+  <rect x="902" y="492" width="62" height="6" rx="3" fill="#334155"/>
+  <rect x="856" y="510" width="154" height="128" rx="10" fill="#1e293b"/>
+  <circle cx="872" cy="528" r="8" fill="#229ED9"/>
+  <path d="M868 528 l8 -3.5 -2 8 -2 -3z" fill="#fff"/>
+  <text x="886" y="532" font-size="12" font-weight="700" fill="#f8fafc">Approval</text>
+  <g font-size="12"><text x="866" y="558" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">restart nginx</text>
+  <text x="866" y="580" fill="#cbd5e1">LXC 103 · from codex</text><text x="866" y="602" fill="#94a3b8">Why: nginx returns 502</text></g>
+  <rect x="856" y="648" width="74" height="30" rx="8" fill="#16a34a"/><text x="893" y="668" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">Approve</text>
+  <rect x="936" y="648" width="74" height="30" rx="8" fill="#dc2626"/><text x="973" y="668" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">Reject</text>
+
+  <path d="M1028 555 H1046" stroke="#34d399" stroke-width="2.5" fill="none" marker-end="url(#g)"/>
+  <rect x="1052" y="490" width="160" height="130" rx="12" fill="#0f172a" stroke="#6b5414"/>
+  <text x="1068" y="518" font-size="15" font-weight="700" fill="#fde68a">2  Snapshot first</text>
+  <g font-size="13" fill="#cbd5e1"><text x="1068" y="546">automatic, rolled back</text><text x="1068" y="566">in one step if needed</text></g>
+
+  <path d="M1132 624 V650" stroke="#fbbf24" stroke-width="2.5" fill="none" marker-end="url(#y)"/>
+  <rect x="1052" y="656" width="160" height="124" rx="12" fill="#0f172a" stroke="#6b5414"/>
+  <text x="1068" y="684" font-size="15" font-weight="700" fill="#fde68a">3  Run</text>
+  <g font-size="12.5" fill="#cbd5e1"><text x="1068" y="712">Proxmox ops token</text><text x="1068" y="732">or guest user mcp-ops</text><text x="1068" y="752">or Home Assistant API</text></g>
+
+  <path d="M1048 752 H1030" stroke="#fbbf24" stroke-width="2.5" fill="none" marker-end="url(#y)"/>
+  <rect x="842" y="716" width="182" height="72" rx="12" fill="#0f172a" stroke="#6b5414"/>
+  <text x="858" y="738" font-size="14" font-weight="700" fill="#fde68a">4  Result</text>
+  <text x="858" y="758" font-size="12" fill="#cbd5e1">reply in Telegram</text><text x="858" y="776" font-size="12" fill="#cbd5e1">and back to the assistant</text>
+
+  <path d="M852 663 C 760 663, 740 690, 726 700" stroke="#f87171" stroke-width="2.5" fill="none" stroke-dasharray="6 5" marker-end="url(#r)"/>
+  <rect x="632" y="704" width="176" height="76" rx="12" fill="#2a1215" stroke="#7f1d1d"/>
+  <text x="648" y="734" font-size="14" font-weight="700" fill="#fca5a5">Rejected or expired</text>
+  <text x="648" y="758" font-size="13" fill="#fecaca">nothing runs</text>
+
+  <text x="48" y="836" font-size="13" fill="#94a3b8">Each guest only accepts the server&#x27;s keys, pinned to one script each: mcp-read can only read, mcp-ops is used only after an approval.</text>
+</svg>

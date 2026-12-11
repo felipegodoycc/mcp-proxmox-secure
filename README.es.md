@@ -15,6 +15,8 @@
 
 </div>
 
+<p align="center"><img src="docs/img/flow.es.svg" alt="Flujo de una lectura y de un cambio en mcp-proxmox-secure" width="100%"></p>
+
 Un servidor [MCP](https://modelcontextprotocol.io) que permite a Claude y a otros asistentes de IA **mirar dentro de tus guests de Proxmox VE y arreglar lo que corre en ellos**: leer logs, estado de servicios, contenedores y actualizaciones pendientes por su cuenta, y reiniciar servicios, actualizar paquetes o ejecutar comandos **solo después de que apruebes la acción exacta en Telegram**, con un snapshot previo.
 
 Pensado para homelabs y clusters pequeños donde quieres que un asistente haga el trabajo pesado de depuración sin entregarle root.
@@ -34,17 +36,7 @@ Funciona igual con clientes interactivos (Claude Code, Claude Desktop) y con age
 
 ## Cómo funciona
 
-```mermaid
-flowchart LR
-    C[Clientes MCP<br/>Claude Code, agentes] -->|Token Bearer| S[mcp-proxmox-secure<br/>control de nivel]
-    S -->|nivel 0: lectura| R[API de Proxmox<br/>token read]
-    S -->|nivel 0: lectura| G1[Guest: mcp-read<br/>comandos fijos]
-    S -->|nivel 2: cola| Q[(Acciones pendientes)]
-    Q --> T[Telegram<br/>Aprobar / Rechazar]
-    T -->|aprobada| E[Ejecutor]
-    E -->|snapshot, encendido, rollback| O[API de Proxmox<br/>token ops]
-    E -->|comando aprobado| G2[Guest: mcp-ops<br/>root]
-```
+El diagrama del inicio muestra los dos caminos: las lecturas van directo a Proxmox, al guest o a Home Assistant, y los cambios esperan en cola hasta que los apruebas en Telegram y se toma un snapshot.
 
 Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `authorized_keys` a un único script cada una, y solo se aceptan desde la IP del servidor MCP:
 
@@ -250,7 +242,10 @@ snapshots, energía, rollback).
 Configuración:
 
 1. En Home Assistant, crea un usuario dedicado (p. ej. `mcp`), entra con él y crea un token de larga
-   duración (Perfil > Seguridad). Las acciones del Supervisor (`hassio.*`) requieren administrador.
+   duración (Perfil > Seguridad). Hazlo
+   administrador: sin eso `ha_log`, `ha_app_restart` y `ha_backup` reciben HTTP 401, porque Home
+   Assistant solo deja a los administradores llegar a los logs y acciones del Supervisor. Activa
+   "Solo puede iniciar sesión desde la red local" en ese usuario.
 2. Ejecuta el instalador con `--homeassistant http://<dirección-ha>:8123`. Pide el token (o usa
    `--ha-token-file F`) y el VMID de la VM de Home Assistant (`--ha-vmid`, o `none`), a la que se le toma
    un snapshot de Proxmox antes de cada cambio. Las ejecuciones siguientes lo conservan;
