@@ -73,6 +73,75 @@ def test_audit_log_is_written(ops) -> None:
 
 
 @pytest.mark.anyio
+async def test_guest_config_requires_approval_and_rechecks_digest(ops) -> None:
+    writes = []
+    current = {"digest": "original"}
+
+    async def get(path, **kwargs):
+        return current.copy()
+
+    async def put(path, **kwargs):
+        writes.append((path, kwargs))
+        return None
+
+    ops.pve.get = get
+    ops.pve.put = put
+    async with Client(build(ops)) as client:
+        res = await client.call_tool(
+            "guest_configure", {"vmid": 107, "changes": {"memory": "512"}, "reason": "Increase memory"}
+        )
+    assert not res.is_error
+    action = ops.tg.asked[-1]
+    assert '"memory": "512"' in action.summary
+    assert writes == []
+    await ops.decide(action.id, True, "telegram:7")
+    assert writes == [("/nodes/node1/lxc/107/config", {"memory": "512", "digest": "original"})]
+    assert ops.store.get(action.id).status == approvals.DONE
+    await ops.decide(action.id, True, "telegram:7")
+    assert len(writes) == 1
+
+    async with Client(build(ops)) as client:
+        await client.call_tool(
+            "guest_configure", {"vmid": 107, "changes": {"cores": "2"}, "reason": "Increase cores"}
+        )
+    action = ops.tg.asked[-1]
+    current["digest"] = "changed"
+    await ops.decide(action.id, True, "telegram:7")
+    assert len(writes) == 1
+    assert ops.store.get(action.id).status == approvals.FAILED
+
+
+@pytest.mark.anyio
+async def test_disk_resize_waits_for_approval_and_reports_failure(ops) -> None:
+    writes = []
+
+    async def put(path, **kwargs):
+        writes.append((path, kwargs))
+        return "UPID:node1:0001:task"
+
+    async def wait_task(upid):
+        return {"exitstatus": "ERROR"}
+
+    ops.pve.put = put
+    ops.pve.wait_task = wait_task
+    async with Client(build(ops)) as client:
+        bad = await client.call_tool(
+            "guest_resize_disk", {"vmid": 107, "disk": "rootfs", "size": "+1G;id", "reason": "Grow disk"}
+        )
+        assert bad.is_error
+        res = await client.call_tool(
+            "guest_resize_disk", {"vmid": 107, "disk": "rootfs", "size": "+1G", "reason": "Grow disk"}
+        )
+    assert not res.is_error
+    action = ops.tg.asked[-1]
+    assert "rootfs" in action.summary and "+1G" in action.summary
+    assert writes == []
+    await ops.decide(action.id, True, "telegram:7")
+    assert writes == [("/nodes/node1/lxc/107/resize", {"disk": "rootfs", "size": "+1G"})]
+    assert ops.store.get(action.id).status == approvals.FAILED
+
+
+@pytest.mark.anyio
 async def test_http_requires_a_known_token(ops) -> None:
     async def ok_app(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})

@@ -54,6 +54,9 @@ class PVE:
     async def post(self, path: str, **data: Any) -> Any:
         return await self._call("POST", path, ops=True, data=data or None)
 
+    async def put(self, path: str, **data: Any) -> Any:
+        return await self._call("PUT", path, ops=True, data=data or None)
+
     async def delete(self, path: str) -> Any:
         return await self._call("DELETE", path, ops=True)
 

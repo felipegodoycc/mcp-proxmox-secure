@@ -8,6 +8,24 @@ from mcp_proxmox_secure.pve import PVE
 
 
 @pytest.mark.anyio
+async def test_put_uses_ops_token_and_encodes_config():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"data": None})
+
+    pve = PVE(["https://node1:8006"], "read", "ops")
+    await pve._http.aclose()
+    pve._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    await pve.put("/nodes/node1/lxc/104/config", memory="512")
+    assert seen[0].method == "PUT"
+    assert seen[0].headers["Authorization"] == "PVEAPIToken=ops"
+    assert seen[0].content == b"memory=512"
+    await pve.aclose()
+
+
+@pytest.mark.anyio
 async def test_fails_over_to_the_next_node_and_remembers_it():
     seen = []
 

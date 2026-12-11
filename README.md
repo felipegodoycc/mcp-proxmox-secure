@@ -61,6 +61,13 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
 | 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback` | Telegram, snapshot first for commands |
 
+`guest_configure` requests guest configuration changes, including CPU, memory and
+network. Exact parameter values are sent to Telegram and the audit log; do not include
+passwords or other secrets. The request is rejected if the configuration changes before
+approval. `guest_resize_disk` requests a disk resize; the guest filesystem may need a
+separate expansion. Proxmox may require additional storage or SDN permissions, and some
+VM changes take effect after restart. Neither operation automatically takes a snapshot.
+
 There is deliberately no tool to delete guests, disks or storage, or to change firewall rules, permissions or cluster networking. Proxmox host maintenance (node upgrades, host services) is out of scope for now.
 
 Output from read tools goes through best-effort secret masking (passwords, tokens, keys, credentials in URLs). Reading a configuration file with credentials needs `guest_run_command`, so it needs your approval.
