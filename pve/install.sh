@@ -15,18 +15,32 @@
 # Run it again, from any node, to pair more guests: keys, tokens and settings are reused.
 set -euo pipefail
 
-repo=$(cd "$(dirname "$0")/.." && pwd)
+# Run without a checkout, e.g. bash -c "$(curl -fsSL .../pve/install.sh)": fetch the whole project
+# (guest scripts, server source) at MCP_REF, default main, and run the installer from it.
+self=${BASH_SOURCE[0]:-}
+if [[ -z $self || ! -f $(dirname "$self")/../guest/mcp-guest-read ]]; then
+	src=${MCP_SOURCE_URL:-https://github.com/felipegodoycc/mcp-proxmox-secure/archive/${MCP_REF:-main}.tar.gz}
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	echo "==> downloading $src"
+	curl -fsSL "$src" | tar -xz -C "$tmp" --strip-components=1
+	status=0
+	bash "$tmp/pve/install.sh" "$@" || status=$?
+	exit "$status"
+fi
+
+repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver=''
 
 usage() {
-	sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '3,15p' "$repo/pve/install.sh" | sed 's/^# \{0,1\}//'
 	cat <<'EOF'
 Options:
   --server lxc|node|none     where the server runs (default: ask)
   --ct VMID                  with --server lxc: the LXC to use; created if it does not exist (default: ask)
   --ct-ip CIDR, --ct-gw IP   new LXC: static address (e.g. 192.0.2.70/24) and gateway
-  --ct-bridge BR, --ct-storage S   new LXC: network bridge (default vmbr0) and root disk storage (default local-zfs)
+  --ct-bridge BR, --ct-storage S   new LXC: network bridge and root disk storage (default: ask, from this node's)
   --ha yes|no                with --server lxc: add the LXC to HA (default: ask)
   --replicate-to NODE|none   with --server lxc: ZFS replication of the LXC to that node (default: ask)
   --mcp-ip IP                with --server none: address the server reaches guests from
@@ -75,6 +89,18 @@ ask() { # ask <prompt> <var> [default|secret]: leaves the variable alone without
 	[[ ${3:-} == secret ]] || reply=${reply:-${3:-}}
 	[[ -z $reply ]] || printf -v "$2" '%s' "$reply"
 }
+
+# valid <var> <regex> <what it must be> <prompt> [default]: asks again until the value matches
+valid() {
+	local -n v=$1
+	until [[ $v =~ $2 ]]; do
+		[[ -t 0 ]] || die "--${1//_/-} must be $3"
+		[[ -z $v ]] || echo "  '$v' is not valid: it must be $3" >&2
+		v=
+		ask "$4" "$1" "${5:-}"
+	done
+}
+ipv4='([0-9]{1,3}\.){3}[0-9]{1,3}'
 
 if [[ -z $server ]]; then
 	[[ -t 0 ]] || die "no terminal for the menu: pass --server lxc|node|none"
@@ -144,18 +170,29 @@ put_file() {
 new_ct=0
 if [[ $server == lxc ]]; then
 	[[ -n $ct ]] || ask "VMID of the LXC for the server (an existing one, or a free VMID to create it)" ct "$(pvesh get /cluster/nextid)"
-	[[ $ct =~ ^[0-9]+$ ]] || die "--ct must be a VMID"
+	valid ct '^[0-9]+$' "a VMID" "VMID of the LXC for the server"
 	if [[ -n ${g_type[$ct]:-} ]]; then
 		[[ ${g_type[$ct]} == lxc && ${g_status[$ct]} == running ]] || die "guest $ct must be a running LXC"
 		# its address on the route towards this node: the one the guests will see
 		mcp_ip=$(in_guest "$ct" "ip -o route get ${node_ip[$local_node]:-1.1.1.1} | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'" | tr -d '[:space:]')
 	else
 		new_ct=1
-		[[ -n $ct_ip ]] || ask "Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)" ct_ip
-		[[ -n $ct_gw ]] || ask "Gateway" ct_gw
-		[[ -n $ct_bridge ]] || { ct_bridge=vmbr0; ask "Network bridge" ct_bridge vmbr0; }
-		[[ -n $ct_storage ]] || { ct_storage=local-zfs; ask "Storage for its disk (ZFS, to replicate it)" ct_storage local-zfs; }
-		[[ $ct_ip =~ ^[0-9.]+/[0-9]+$ && $ct_gw =~ ^[0-9.]+$ ]] || die "the new LXC needs --ct-ip ADDRESS/PREFIX and --ct-gw"
+		valid ct_ip "^$ipv4/([0-9]|[12][0-9]|3[0-2])\$" "an IPv4 address with its prefix length, e.g. 192.168.1.70/24" \
+			"Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)"
+		valid ct_gw "^$ipv4\$" "an IPv4 address, e.g. 192.168.1.1" "Gateway"
+		# offer only what exists on this node: active storages for container disks (ZFS first, it can be replicated)
+		mapfile -t storages < <(pvesh get "/nodes/$local_node/storage" --content rootdir --enabled 1 --output-format json |
+			json 'for (sort { ($b->{type} eq "zfspool") <=> ($a->{type} eq "zfspool") || $a->{storage} cmp $b->{storage} }
+				grep { $_->{active} } @{decode_json($_)}) { print "$_->{storage} ($_->{type})\n" }')
+		mapfile -t bridges < <(pvesh get "/nodes/$local_node/network" --type any_bridge --output-format json |
+			json 'print "$_->{iface}\n" for sort { $a->{iface} cmp $b->{iface} } @{decode_json($_)}')
+		((${#storages[@]})) || die "no active storage for container disks on $local_node"
+		((${#bridges[@]})) || die "no network bridge on $local_node"
+		names=$(printf '%s\n' "${storages[@]%% *}" | paste -sd'|')
+		[[ -n $ct_bridge ]] || { ct_bridge=${bridges[0]}; ask "Network bridge (${bridges[*]})" ct_bridge "${bridges[0]}"; }
+		valid ct_bridge "^($(printf '%s\n' "${bridges[@]}" | paste -sd'|'))\$" "one of: ${bridges[*]}" "Network bridge" "${bridges[0]}"
+		[[ -n $ct_storage ]] || { ct_storage=${storages[0]%% *}; ask "Storage for its disk: ${storages[*]}" ct_storage "$ct_storage"; }
+		valid ct_storage "^($names)\$" "one of: ${names//|/, }" "Storage for its disk" "${storages[0]%% *}"
 		mcp_ip=${ct_ip%/*}
 	fi
 	[[ -n $ha ]] || { ha=yes; ask "Add the LXC to HA, so it restarts on another node if its node fails? (yes/no)" ha yes; }
@@ -205,6 +242,52 @@ else
 	mapfile -t ops < <(pick "Guests where approved changes may run (root, only after Telegram approval)" on "${chosen[@]}")
 fi
 is_ops() { local v; for v in "${ops[@]}"; do [[ $v == "$1" ]] && return 0; done; return 1; }
+
+# VMs are reached through the QEMU guest agent: without it the node has no way in, so it cannot install it either.
+no_agent=()
+for vmid in "${chosen[@]}"; do
+	[[ ${g_type[$vmid]} == qemu ]] || continue
+	on_node "${g_node[$vmid]}" qm guest cmd "$vmid" ping &>/dev/null || no_agent+=("$vmid")
+done
+if ((${#no_agent[@]})); then
+	echo
+	echo "These VMs have no QEMU guest agent running, so they cannot be paired yet: ${no_agent[*]}"
+	enable=no
+	ask "Turn on the agent option in their Proxmox config now (qm set --agent enabled=1; no reboot)? (yes/no)" enable no
+	for vmid in "${no_agent[@]}"; do
+		if [[ $enable == yes ]]; then on_node "${g_node[$vmid]}" qm set "$vmid" --agent enabled=1 >/dev/null && echo "  $vmid: agent option on"; fi
+	done
+	cat <<EOF
+  For each of them:$([[ $enable == yes ]] || printf '\n    on its node:      qm set <vmid> --agent enabled=1')
+    inside the VM:    apt install -y qemu-guest-agent && systemctl enable --now qemu-guest-agent
+    then:             qm reboot <vmid>   (from Proxmox, not from inside: it adds the agent's device)
+EOF
+	reboot=no
+	if [[ $enable == yes ]]; then
+		ask "Once the package is installed inside them, reboot ${no_agent[*]} from Proxmox now and pair them in this run? (yes/no)" reboot no
+	fi
+	if [[ $reboot == yes ]]; then
+		for vmid in "${no_agent[@]}"; do
+			echo "  $vmid: rebooting"
+			on_node "${g_node[$vmid]}" qm reboot "$vmid" --timeout 300 >/dev/null || echo "  $vmid: reboot failed" >&2
+		done
+		for vmid in "${no_agent[@]}"; do
+			for _ in $(seq 36); do on_node "${g_node[$vmid]}" qm guest cmd "$vmid" ping &>/dev/null && break; sleep 5; done
+		done
+	fi
+	keep=() still=()
+	for vmid in "${chosen[@]}"; do
+		if [[ " ${no_agent[*]} " != *" $vmid "* ]] ||
+			{ [[ $reboot == yes ]] && on_node "${g_node[$vmid]}" qm guest cmd "$vmid" ping &>/dev/null; }; then
+			keep+=("$vmid")
+		else
+			still+=("$vmid")
+		fi
+	done
+	((${#still[@]} == 0)) || echo "  Not paired in this run (no agent answering): ${still[*]}. Run the installer again once they have it."
+	chosen=("${keep[@]}")
+	((${#chosen[@]})) || die "no guest left to pair"
+fi
 
 echo
 if [[ $server == lxc ]]; then

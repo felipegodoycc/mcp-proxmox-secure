@@ -24,6 +24,9 @@ case "$2" in
   [[ -f $STATE/ct110 ]] && echo ',{"vmid":110,"type":"lxc","node":"nodo2","status":"running","name":"mcp"}'
   echo ']' ;;
 /cluster/nextid) echo 110 ;;
+/nodes/nodo1/storage) echo '[{"storage":"local","type":"dir","active":1},{"storage":"tank","type":"zfspool","active":1},
+  {"storage":"nfs","type":"nfs","active":0}]' ;;
+/nodes/nodo1/network) echo '[{"iface":"vmbr1"},{"iface":"vmbr0"}]' ;;
 esac""",
     "pveum": r"""
 echo "pveum $*" >>"$LOG"
@@ -50,6 +53,11 @@ exec) # pct exec <vmid> -- bash -c <script> | pct exec <vmid> -- tar ... (reads 
   if [[ $4 == bash ]]; then VMID=$2 exec guest "$6"; else cat "$STATE/ct-config.tgz"; fi ;;
 esac""",
     "qm": r"""
+case $1 in
+guest) if [[ $2 == cmd ]]; then [[ -f $STATE/no-agent-$3 ]] && exit 2; exit 0; fi ;;
+set) echo "qm $*" >>"$LOG"; exit 0 ;;
+reboot) echo "qm $*" >>"$LOG"; rm -f "$STATE/no-agent-$2"; exit 0 ;;
+esac
 out=$(VMID=$3 guest "${9}")  # qm guest exec <vmid> --timeout 600 -- bash -c <script>
 perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$out"
 """,
@@ -85,6 +93,9 @@ def env(tmp_path):
         "STATE": str(tmp_path),
         "TMPDIR": str(tmp_path),
     }
+
+
+CMD_NONE = [str(REPO / "pve/install.sh"), "--server", "none", "--mcp-ip", "192.0.2.70", "--yes", "--out"]
 
 
 def run(env, out, *args):
@@ -141,7 +152,7 @@ def ct_config(tmp_path):
 
 def test_server_in_new_lxc_then_rerun_reads_config_from_it(env, tmp_path):
     lxc = [str(REPO / "pve/install.sh"), "--server", "lxc", "--ct", "110", "--yes", "--ha", "yes"]
-    new = ["--ct-ip", "192.0.2.70/24", "--ct-gw", "192.0.2.1", "--ct-storage", "local-zfs", "--ct-bridge", "vmbr0"]
+    new = ["--ct-ip", "192.0.2.70/24", "--ct-gw", "192.0.2.1", "--ct-storage", "tank", "--ct-bridge", "vmbr0"]
     tg = ["--telegram-chat-id", "-100", "--telegram-approver", "42"]
     r = subprocess.run(
         [*lxc, *new, *tg, "--replicate-to", "nodo2", "--guests", "103", "--ops-guests", "103"],
@@ -207,3 +218,203 @@ def test_lxc_cannot_pair_itself(env, tmp_path):
         stdin=subprocess.DEVNULL,
     )
     assert r.returncode != 0 and "own LXC" in r.stderr
+
+
+def test_asks_again_for_an_ip_without_prefix(env, tmp_path):
+    """Regression: an address typed without /prefix used to abort the installer."""
+    import pty
+
+    token = tmp_path / "tg"
+    token.write_text("123:abc\n")
+    master, slave = pty.openpty()
+    os.write(master, b"192.0.2.70\n192.0.2.70/24\n")
+    r = subprocess.run(
+        [
+            str(REPO / "pve/install.sh"),
+            "--server",
+            "lxc",
+            "--ct",
+            "110",
+            "--ct-gw",
+            "192.0.2.1",
+            "--ct-bridge",
+            "vmbr0",
+            "--ct-storage",
+            "tank",
+            "--ha",
+            "no",
+            "--replicate-to",
+            "none",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+            "--telegram-token-file",
+            str(token),
+            "--telegram-chat-id",
+            "1",
+            "--telegram-approver",
+            "1",
+            "--yes",
+        ],
+        env=env,
+        stdin=slave,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    os.close(master)
+    os.close(slave)
+    assert r.returncode == 0, r.stderr
+    assert "'192.0.2.70' is not valid" in r.stderr
+    assert "ip=192.0.2.70/24" in Path(env["LOG"]).read_text()
+
+
+def test_rejects_ip_without_prefix_when_unattended(env, tmp_path):
+    r = subprocess.run(
+        [
+            str(REPO / "pve/install.sh"),
+            "--server",
+            "lxc",
+            "--ct",
+            "110",
+            "--ct-ip",
+            "192.0.2.70",
+            "--ct-gw",
+            "192.0.2.1",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+            "--yes",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode != 0 and "--ct-ip must be an IPv4 address with its prefix length" in r.stderr
+
+
+def test_new_lxc_storage_must_exist_on_the_node(env, tmp_path):
+    r = subprocess.run(
+        [
+            str(REPO / "pve/install.sh"),
+            "--server",
+            "lxc",
+            "--ct",
+            "110",
+            "--ct-ip",
+            "192.0.2.70/24",
+            "--ct-gw",
+            "192.0.2.1",
+            "--ct-storage",
+            "local-zfs",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+            "--yes",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode != 0 and "--ct-storage must be one of: tank, local" in r.stderr
+
+
+def test_vm_without_guest_agent_is_skipped_with_instructions(env, tmp_path):
+    (tmp_path / "no-agent-105").touch()
+    r = run(env, tmp_path / "cfg", "--guests", "103,105", "--ops-guests", "none")
+    assert r.returncode == 0, r.stderr
+    assert "no QEMU guest agent running, so they cannot be paired yet: 105" in r.stdout
+    assert "apt install -y qemu-guest-agent" in r.stdout
+    assert set(tomllib.loads((tmp_path / "cfg/config.toml").read_text())["guests"]) == {"103"}
+    assert "qm set" not in Path(env["LOG"]).read_text()  # unattended: config left alone
+
+
+def test_runs_without_a_checkout(env, tmp_path):
+    """bash -c "$(curl .../install.sh)": the installer fetches the project and runs from it."""
+    tarball = tmp_path / "src.tar.gz"
+    subprocess.run(
+        [
+            "tar",
+            "-czf",
+            str(tarball),
+            "--exclude=.git",
+            "--exclude=.venv",
+            "--transform",
+            "s,^\\.,mcp-proxmox-secure-main,",
+            "-C",
+            str(REPO),
+            ".",
+        ],
+        check=True,
+    )
+    script = (REPO / "pve/install.sh").read_text()
+    out = tmp_path / "cfg"
+    r = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "bash",
+            "--server",
+            "none",
+            "--mcp-ip",
+            "192.0.2.70",
+            "--out",
+            str(out),
+            "--yes",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+        ],
+        env={**env, "MCP_SOURCE_URL": tarball.as_uri()},
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        cwd=tmp_path,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "downloading file://" in r.stdout
+    assert set(tomllib.loads((out / "config.toml").read_text())["guests"]) == {"103"}
+
+
+def test_vm_without_agent_rebooted_on_request_is_paired(env, tmp_path):
+    import pty
+
+    (tmp_path / "no-agent-105").touch()
+    token = tmp_path / "tg"
+    token.write_text("123:abc\n")
+    master, slave = pty.openpty()
+    os.write(master, b"yes\nyes\n")  # turn on the agent option, then reboot
+    r = subprocess.run(
+        [
+            *CMD_NONE,
+            str(tmp_path / "cfg"),
+            "--guests",
+            "103,105",
+            "--ops-guests",
+            "none",
+            "--telegram-token-file",
+            str(token),
+            "--telegram-chat-id",
+            "1",
+            "--telegram-approver",
+            "1",
+        ],
+        env=env,
+        stdin=slave,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    os.close(master)
+    os.close(slave)
+    assert r.returncode == 0, r.stderr
+    log = Path(env["LOG"]).read_text()
+    assert "qm set 105 --agent enabled=1" in log and "qm reboot 105" in log
+    assert set(tomllib.loads((tmp_path / "cfg/config.toml").read_text())["guests"]) == {"103", "105"}
