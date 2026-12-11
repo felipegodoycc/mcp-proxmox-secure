@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import logging
 import re
@@ -71,6 +72,17 @@ action_status. Never try to work around an approval or a refusal. Prefer
 reading logs and status before proposing a change, and explain the reason
 clearly: the approver sees it. Do not read secrets or configuration files with
 credentials unless the user asked for it; that requires guest_run_command."""
+
+
+def h(value: Any) -> str:
+    """Escape for Telegram HTML: model-, guest- and command-supplied text must not become markup."""
+    return html.escape(str(value), quote=False)
+
+
+def who(approver: str) -> str:
+    """'telegram:<id>:<username>' -> '@username', or the id when there is no username."""
+    _, uid, name = [*approver.split(":", 2), "", ""][:3]
+    return f"@{name}" if name else uid
 
 
 def token_digest(token: str) -> str:
@@ -130,6 +142,15 @@ class Ops:
         self.cfg, self.pve, self.ssh, self.store, self.tg, self.audit = cfg, pve, ssh, store, telegram, audit
         self.node_poll_s, self.node_poll_max = 60, 180  # watch a node cycle for up to 3 hours
         self._watchers: set[asyncio.Task[None]] = set()
+        self._messages: dict[str, int] = {}  # action id -> its Telegram approval message, for replies
+
+    def client_app(self, ctx: Context) -> str | None:
+        """Name and version the MCP client announced at initialize (self-reported, unverified)."""
+        try:
+            info = ctx.session.client_params.client_info
+            return f"{info.name} {info.version}".strip()
+        except Exception:
+            return None
 
     def client(self, ctx: Context) -> str:
         return client_for((ctx.headers or {}).get("authorization"), self.cfg.clients) or "unknown"
@@ -158,26 +179,39 @@ class Ops:
         return f"task {upid}: {status.get('exitstatus')}"
 
     async def request(self, ctx: Context, tool: str, vmid: int, kind: str, params: dict[str, Any], reason: str,
-                      what: str, target: str | None = None) -> str:  # fmt: skip
-        """Queue an action and ask for approval in Telegram. target describes a non-guest target (a node)."""
+                      what: str, target: str | None = None, code: str | None = None) -> str:  # fmt: skip
+        """Queue an action and ask for approval in Telegram.
+
+        target describes a non-guest target (a node); code is shown verbatim (a command, changes).
+        """
         if target is None:
             try:
                 g = await self.pve.guest(vmid)
             except PVEError as e:
                 raise ToolError(str(e)) from e
-            target = f"guest {vmid} ({g.get('name', '?')}, {g['type']} on {g['node']}, {g.get('status')})"
+            kind_name = "CT" if g["type"] == "lxc" else "VM"
+            target = f"{kind_name} {vmid} · {g.get('name', '?')} · on {g['node']} ({g.get('status')})"
         snapshot = kind == "ssh" and self.cfg.guests[vmid].snapshot_before_changes
         ttl = self.cfg.approval_ttl_minutes
         client = self.client(ctx)
-        summary = "\n".join([
-            "mcp-proxmox-secure: approval needed",
-            f"Target: {target}",
-            f"Action: {what}",
-            f"Snapshot first: {'yes' if snapshot else 'no'}",
-            f"Reason given by the model (unverified): {reason}",
-            f"Client: {client}",
-            f"Expires in {ttl} min",
-        ])  # fmt: skip
+        app = self.client_app(ctx)
+        lines = [
+            "🛠 <b>Approval needed</b>",
+            "",
+            f"<b>Target:</b> {h(target)}",
+            f"<b>Action:</b> {h(what)}",
+        ]
+        if code:
+            lines.append(f"<pre>{h(code)}</pre>")
+        lines += [
+            "",
+            "<b>Reason</b> <i>(written by the model, unverified)</i>",
+            h(reason),
+            "",
+            f"📸 Snapshot first: {'yes' if snapshot else 'no'} · ⏳ expires in {ttl} min",
+            f"👤 Token: <code>{h(client)}</code>" + (f" · app: {h(app)} <i>(self-reported)</i>" if app else ""),
+        ]
+        summary = "\n".join(lines)
         a = self.store.add(client, kind, vmid, params, reason, summary, ttl * 60)
         self.audit.write(client=client, tool=tool, level=2, vmid=vmid, action_id=a.id, outcome="requested",
                          params=params, reason=reason)  # fmt: skip
@@ -191,22 +225,32 @@ class Ops:
             f"Nothing has run yet. Call action_status with this id to see the outcome."
         )
 
-    async def decide(self, action_id: str, approved: bool, approver: str) -> None:
-        """Called by the Telegram poller for a valid button press."""
+    async def decide(self, action_id: str, approved: bool, approver: str, message_id: int | None = None) -> None:
+        """Called by the Telegram poller for a valid button press on the approval message message_id."""
         a = self.store.get(action_id)
+
+        async def mark(status_line: str) -> None:
+            if message_id is not None and a is not None:
+                await self.tg.edit(message_id, f"{a.summary}\n\n{status_line} · <code>{a.id}</code>")
+
         if a is None or a.status != approvals.PENDING:
-            await self.tg.notify(f"Action {action_id}: nothing to do ({a.status if a else 'unknown id'}).")
+            state = a.status if a else "unknown action"
+            await mark(f"⌛ <b>{h(state.capitalize())}</b>, nothing ran")
+            if a is None or message_id is None:
+                await self.tg.notify(f"Action <code>{h(action_id)}</code>: nothing to do ({h(state)}).")
             return
         if not approved:
             if self.store.finish(a.id, approvals.REJECTED, "rejected by the approver", approvals.PENDING, approver):
                 self.audit.write(tool="approval", action_id=a.id, outcome="rejected", approver=approver)
-                await self.tg.notify(f"Action {a.id} rejected.")
+                await mark(f"🚫 <b>Rejected</b> by {h(who(approver))}")
             return
         if not self.store.claim(a.id, approver):
-            await self.tg.notify(f"Action {a.id} was already handled or has expired.")
+            await mark("⌛ <b>Already handled or expired</b>, nothing ran")
             return
         self.audit.write(tool="approval", action_id=a.id, outcome="approved", approver=approver)
-        await self.tg.notify(f"Action {a.id} approved, running.")
+        if message_id is not None:
+            self._messages[a.id] = message_id
+        await mark(f"▶️ <b>Approved</b> by {h(who(approver))}, running…")
         try:
             result = await self.execute(a)
             ok = not result.startswith("FAILED")
@@ -216,7 +260,12 @@ class Ops:
         status = approvals.DONE if ok else approvals.FAILED
         self.store.finish(a.id, status, result, approvals.RUNNING)
         self.audit.write(tool="execute", action_id=a.id, vmid=a.vmid, outcome=status, result=result[-2000:])
-        await self.tg.notify(f"Action {a.id} {status}.\n{result[-3000:]}")
+        if ok:
+            await mark(f"✅ <b>Done</b> · approved by {h(who(approver))}")
+        else:
+            await mark(f"❌ <b>Failed</b> · approved by {h(who(approver))}")
+        icon, word = ("✅", "Done") if ok else ("❌", "Failed")
+        await self.tg.notify(f"{icon} <b>{word}</b> <code>{a.id}</code>\n<pre>{h(result[-3500:])}</pre>", message_id)
 
     def node_host(self, node: str) -> str:
         if node not in self.cfg.nodes:
@@ -245,10 +294,13 @@ class Ops:
             state = next((line.split()[1:] for line in out.splitlines() if line.startswith("state: ")), [])
             if code == 0 and state and state[0] in ("completed", "failed"):
                 self.audit.write(tool="node_upgrade", action_id=action_id, node=node, outcome=state[0])
-                await self.tg.notify(f"Node {node} maintenance ({action_id}) {state[0]}: {' '.join(state[2:])}")
+                icon = "✅" if state[0] == "completed" else "❌"
+                text = f"{icon} <b>Node {h(node)} maintenance {h(state[0])}</b>\n{h(' '.join(state[2:]))}"
+                await self.tg.notify(text, self._messages.get(action_id))
                 return
         await self.tg.notify(
-            f"Node {node} maintenance ({action_id}): no result after watching; check node_maintenance_status"
+            f"⚠️ <b>Node {h(node)} maintenance</b>: no result yet, see node_maintenance_status",
+            self._messages.get(action_id),
         )
 
     async def execute(self, a: Action) -> str:
@@ -496,7 +548,7 @@ def build(ops: Ops) -> MCPServer:
 
     def ssh_action(ctx: Context, tool: str, vmid: int, command: str, reason: str, what: str) -> Any:
         ops.host(vmid)  # fail now, not after approval, if the guest has no SSH host
-        return ops.request(ctx, tool, vmid, "ssh", {"command": command}, reason, what)
+        return ops.request(ctx, tool, vmid, "ssh", {"command": command}, reason, what, code=command)
 
     @mcp.tool(annotations=IMPACT)
     async def guest_restart_service(ctx: Context, vmid: Vmid, unit: str, reason: Reason) -> str:
@@ -504,7 +556,7 @@ def build(ops: Ops) -> MCPServer:
         if not UNIT.match(unit):
             raise ToolError("invalid unit name")
         command = f"systemctl restart {shlex.quote(unit)} && systemctl status --no-pager --lines=5 {shlex.quote(unit)}"
-        return await ssh_action(ctx, "guest_restart_service", vmid, command, reason, f"run: {command}")
+        return await ssh_action(ctx, "guest_restart_service", vmid, command, reason, f"restart service {unit}")
 
     @mcp.tool(annotations=IMPACT)
     async def guest_restart_container(ctx: Context, vmid: Vmid, container: str, reason: Reason) -> str:
@@ -512,7 +564,9 @@ def build(ops: Ops) -> MCPServer:
         if not CONTAINER.match(container):
             raise ToolError("invalid container name")
         command = f"docker restart {shlex.quote(container)}"
-        return await ssh_action(ctx, "guest_restart_container", vmid, command, reason, f"run: {command}")
+        return await ssh_action(
+            ctx, "guest_restart_container", vmid, command, reason, f"restart Docker container {container}"
+        )
 
     @mcp.tool(annotations=IMPACT)
     async def guest_upgrade_packages(ctx: Context, vmid: Vmid, reason: Reason) -> str:
@@ -522,7 +576,9 @@ def build(ops: Ops) -> MCPServer:
             "apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade && "
             "if [ -f /var/run/reboot-required ]; then echo 'REBOOT REQUIRED'; fi"
         )
-        return await ssh_action(ctx, "guest_upgrade_packages", vmid, command, reason, f"run: {command}")
+        return await ssh_action(
+            ctx, "guest_upgrade_packages", vmid, command, reason, "upgrade packages (apt full-upgrade)"
+        )
 
     @mcp.tool(annotations=IMPACT)
     async def guest_run_command(
@@ -533,7 +589,7 @@ def build(ops: Ops) -> MCPServer:
         Use for anything the fixed tools do not cover, including reading a configuration file
         the user asked about. Needs human approval; returns an action id.
         """
-        return await ssh_action(ctx, "guest_run_command", vmid, command, reason, f"run as root:\n{command}")
+        return await ssh_action(ctx, "guest_run_command", vmid, command, reason, "run a command as root")
 
     @mcp.tool(annotations=IMPACT)
     async def guest_configure(ctx: Context, vmid: Vmid, changes: dict[str, str], reason: Reason) -> str:
@@ -563,7 +619,8 @@ def build(ops: Ops) -> MCPServer:
             "guest_config",
             {"changes": changes, "digest": digest},
             reason,
-            f"change guest configuration to: {rendered}",
+            "change the guest configuration",
+            code=json.dumps(changes, indent=1, ensure_ascii=False, sort_keys=True),
         )
 
     @mcp.tool(annotations=IMPACT)
@@ -616,7 +673,7 @@ def build(ops: Ops) -> MCPServer:
         params: dict[str, Any] = {"id": job_id, "target": target, "schedule": schedule}
         if rate is not None:
             params["rate"] = rate
-        what = f"create replication job {job_id}: {g['node']} -> {target}, schedule {schedule}" + (
+        what = f"create replication job {job_id}: {g['node']} → {target}, schedule {schedule}" + (
             f", max {rate} MB/s" if rate is not None else ""
         )
         return await ops.request(ctx, "replication_create", vmid, "replication_create", params, reason, what)

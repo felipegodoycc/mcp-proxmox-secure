@@ -163,7 +163,7 @@ async def test_node_upgrade_waits_for_approval_then_starts_the_cycle(ops) -> Non
     assert bad.is_error and unknown.is_error and not res.is_error
     assert ops.ssh.node_calls == []  # nothing ran yet
     action = ops.tg.asked[0]
-    assert "Target: node node1" in action.summary and "stay (stopped during a reboot): ct:100" in action.summary
+    assert "<b>Target:</b> node node1" in action.summary and "stay (stopped during a reboot): ct:100" in action.summary
 
     await ops.decide(action.id, True, "telegram:7:felipe")
     assert ops.ssh.node_calls == [("192.0.2.50", "start", "yes", "ct:100")]
@@ -196,7 +196,7 @@ async def test_node_cycle_outcome_reaches_telegram(ops) -> None:
         if any("completed" in n for n in ops.tg.notes):
             break
         await anyio.sleep(0.01)
-    assert any(n.endswith("completed: upgraded and rebooted into 6.14") for n in ops.tg.notes)
+    assert any("maintenance completed</b>\nupgraded and rebooted into 6.14" in n for n in ops.tg.notes)
 
 
 @pytest.mark.anyio
@@ -251,7 +251,7 @@ async def test_replication_create_and_run_need_approval(ops) -> None:
     assert same.is_error and unknown.is_error and missing.is_error
     assert not res.is_error and not run.is_error and ops.pve.posts == []  # nothing ran yet
     create, run_now = ops.tg.asked
-    assert "create replication job 108-1: node1 -> node2, schedule */15" in create.summary
+    assert "create replication job 108-1: node1 → node2, schedule */15" in create.summary
 
     await ops.decide(create.id, True, "telegram:7:felipe")
     await ops.decide(run_now.id, True, "telegram:7:felipe")
@@ -275,3 +275,22 @@ async def test_storage_content_lists_volumes(ops) -> None:
     async with Client(build(ops)) as c:
         res = await c.call_tool("storage_content", {"node": "node2", "storage": "tank", "vmid": 108})
     assert not res.is_error and "tank:subvol-108-disk-0" in res.content[0].text and ops.tg.asked == []
+
+
+@pytest.mark.anyio
+async def test_telegram_message_is_formatted_escaped_and_updated(ops) -> None:
+    reason = 'stuck <a href="https://evil.example">click</a> & <b>now</b>'
+    async with Client(build(ops)) as c:
+        await c.call_tool("guest_run_command", {"vmid": 107, "command": "echo '<i>' && true", "reason": reason})
+    a = ops.tg.asked[0]
+    assert "<b>Approval needed</b>" in a.summary and "<pre>echo '&lt;i&gt;' &amp;&amp; true</pre>" in a.summary
+    assert '&lt;a href="https://evil.example"&gt;click&lt;/a&gt; &amp; &lt;b&gt;now&lt;/b&gt;' in a.summary
+    assert "<a " not in a.summary and "app: mcp " in a.summary  # client self-reported name shown
+
+    await ops.decide(a.id, True, "telegram:7:felipe", 99)
+    assert [m for m, _ in ops.tg.edits] == [99, 99]
+    assert "▶️ <b>Approved</b> by @felipe" in ops.tg.edits[0][1] and "✅ <b>Done</b>" in ops.tg.edits[1][1]
+    assert ops.tg.notes[-1].endswith("exit code 0\nrestarted</pre>")
+
+    await ops.decide(a.id, True, "telegram:7:felipe", 99)  # pressed again
+    assert "nothing ran" in ops.tg.edits[-1][1] and len(ops.ssh.ops_calls) == 1

@@ -676,3 +676,19 @@ def test_every_run_updates_the_roles(env, tmp_path):
     assert run(env, out, "--guests", "none").returncode == 0
     roles = [line for line in Path(env["LOG"]).read_text().splitlines() if "role add MCPOps" in line]
     assert len(roles) == 2 and all("VM.Replicate" in line for line in roles)
+
+
+def test_add_client_creates_one_more_named_token(env, tmp_path):
+    out = tmp_path / "cfg"
+    first = run(env, out, "--guests", "none")
+    assert first.returncode == 0 and "Client token for claude-code" in first.stdout
+    r = run(env, out, "--guests", "none", "--add-client", "codex")
+    assert r.returncode == 0, r.stderr
+    assert "Client token for codex" in r.stdout and 'bearer_token_env_var = "PROXMOX_MCP_TOKEN"' in r.stdout
+    clients = tomllib.loads((out / "config.toml").read_text())["clients"]
+    assert set(clients) == {"claude-code", "codex"}
+    old = clients["codex"]
+    assert run(env, out, "--guests", "none", "--add-client", "codex").returncode == 0  # replaces its token
+    clients = tomllib.loads((out / "config.toml").read_text())["clients"]
+    assert set(clients) == {"claude-code", "codex"} and clients["codex"] != old
+    assert run(env, out, "--guests", "none", "--add-client", "Bad Name").returncode != 0

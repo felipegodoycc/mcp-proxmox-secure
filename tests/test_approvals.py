@@ -41,7 +41,7 @@ async def test_only_approvers_in_the_chat(chat: int, user: int, data: str, accep
     tg._call = fake_call  # type: ignore[method-assign]
     decisions = []
 
-    async def on_decision(action_id: str, approved: bool, approver: str) -> None:
+    async def on_decision(action_id: str, approved: bool, approver: str, message_id: int | None) -> None:
         decisions.append((action_id, approved))
 
     query = {"id": "q", "from": {"id": user}, "message": {"chat": {"id": chat}}, "data": data}

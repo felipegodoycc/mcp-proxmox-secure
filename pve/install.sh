@@ -32,7 +32,7 @@ fi
 repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver='' reconfigure='' rotate_tokens=0
-add_guests=0 node_maint=''
+add_guests=0 node_maint='' add_client=''
 
 usage() {
 	sed -n '3,15p' "$repo/pve/install.sh" | sed 's/^# \{0,1\}//'
@@ -54,6 +54,8 @@ Options:
   --reconfigure telegram     ask the Telegram settings again, showing the current ones
   --node-maintenance yes|no  let the MCP upgrade Proxmox nodes, one at a time, after approval (default: ask;
                              keeps the current choice). Adds a root SSH key on every node, pinned to mcp-node-ops
+  --add-client NAME          create a bearer token for one more MCP client (e.g. codex, n8n); it is shown once and
+                             named in every approval message. Running it again for a NAME replaces its token
   --rotate-tokens            replace the mcp@pve API tokens when their secrets are lost
   --out DIR                  with --server none: where to write the configuration (default /root/mcp-proxmox-secure-config)
   --yes                      do not ask for confirmation
@@ -79,6 +81,7 @@ while (($#)); do
 	--telegram-approver) tg_approver=$2; shift 2 ;;
 	--reconfigure) reconfigure=$2; shift 2 ;;
 	--rotate-tokens) rotate_tokens=1; shift ;;
+	--add-client) add_client=$2; shift 2 ;;
 	--node-maintenance) node_maint=$2; shift 2 ;;
 	--guests) guests_arg=$2; shift 2 ;;
 	--ops-guests) ops_arg=$2; shift 2 ;;
@@ -522,11 +525,20 @@ fi
 	while read -r vmid ip; do printf '[guests.%s]\nhost = "%s"\n\n' "$vmid" "$ip"; done <"$out/guests.list"
 } >>"$config"
 # ---- client token and Telegram ----
-client_token=
-if ! sed -n '/^\[clients\]/,/^\[/p' "$config" | grep -q '= "[0-9a-f]\{64\}"'; then
+# One token per client, so each approval message says which client asked: claude-code on the first run,
+# more with --add-client NAME.
+client_token='' client_name=''
+if [[ -n $add_client ]]; then
+	valid add_client '^[a-z][a-z0-9_-]{0,31}$' "a short lowercase name, e.g. codex" "Client name"
+	client_name=$add_client
+elif ! sed -n '/^\[clients\]/,/^\[/p' "$config" | grep -q '= "[0-9a-f]\{64\}"'; then
+	client_name=claude-code
+fi
+if [[ -n $client_name ]]; then
 	client_token=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
 	digest=$(printf '%s' "$client_token" | sha256sum | cut -d' ' -f1)
-	sed -i "/^\[clients\]/a claude-code = \"$digest\"" "$config"
+	sed -i "/^$client_name = \"[0-9a-f]\{64\}\"/d" "$config"
+	sed -i "/^\[clients\]/a $client_name = \"$digest\"" "$config"
 fi
 # Asked when missing or with --reconfigure telegram; flags always apply. 123456789 is the example's placeholder.
 [[ -z $reconfigure || $reconfigure == telegram ]] || die "--reconfigure accepts: telegram"
@@ -619,9 +631,14 @@ say "paired: ${paired[*]:-none}"
 if [[ -n $client_token ]]; then
 	cat <<EOF
 
-Client token for claude-code (shown once, not stored):
+Client token for $client_name (shown once, not stored):
   $client_token
-Add the server to Claude Code with:
-  claude mcp add --transport http proxmox http://$mcp_ip:8765/mcp --header "Authorization: Bearer $client_token"
+Claude Code:
+  claude mcp add --transport http proxmox http://$mcp_ip:8765/mcp --header "Authorization: Bearer $client_token" -s user
+Codex (~/.codex/config.toml; put the token in the PROXMOX_MCP_TOKEN environment variable):
+  [mcp_servers.proxmox]
+  url = "http://$mcp_ip:8765/mcp"
+  bearer_token_env_var = "PROXMOX_MCP_TOKEN"
+Any other client: send the header "Authorization: Bearer <token>" to http://$mcp_ip:8765/mcp
 EOF
 fi

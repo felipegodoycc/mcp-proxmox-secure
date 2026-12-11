@@ -249,14 +249,37 @@ To let the assistant read a log file, add its absolute path to `/etc/mcp-guest/l
 
 ## Connect a client
 
-Claude Code:
+Give every client its own token, so the approval message tells you who asked. The first install
+creates one named `claude-code`; create more by running the installer again with
+`--add-client <name>` (for example `codex` or `n8n`). The token is shown once; running it again for
+the same name replaces it.
+
+Claude Code (`-s user` makes it available in every folder):
 
 ```bash
 claude mcp add --transport http proxmox http://<mcp-server>:8765/mcp \
-  --header "Authorization: Bearer <token>"
+  --header "Authorization: Bearer <token>" -s user
+```
+
+Codex (`~/.codex/config.toml`, token in the `PROXMOX_MCP_TOKEN` environment variable):
+
+```toml
+[mcp_servers.proxmox]
+url = "http://<mcp-server>:8765/mcp"
+bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 ```
 
 Use `https://` once you set `tls_cert` and `tls_key`. Any client that speaks Streamable HTTP and can send a bearer token works the same way.
+
+## Approval messages in Telegram
+
+Each request arrives as one message with the target, the action, the exact command or changes in a
+code block, the model's reason (marked as unverified), whether a snapshot is taken first, when it
+expires, the client token that asked and the name the client application reports about itself (the
+token is what proves it; the application name is self-reported). Pressing a button updates that same
+message (approved, rejected, done or failed, and by whom) and the result arrives as a reply to it.
+Everything that comes from the model, a guest or a command is escaped, so it cannot add formatting
+or links.
 
 ## Exposure
 

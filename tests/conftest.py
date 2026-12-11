@@ -71,12 +71,16 @@ class FakeTelegram:
     def __init__(self) -> None:
         self.asked: list[Any] = []
         self.notes: list[str] = []
+        self.edits: list[tuple[int, str]] = []
 
     async def ask(self, a: Any) -> None:
         self.asked.append(a)
 
-    async def notify(self, text: str) -> None:
+    async def notify(self, text: str, reply_to: int | None = None) -> None:
         self.notes.append(text)
+
+    async def edit(self, message_id: int, text: str) -> None:
+        self.edits.append((message_id, text))
 
     async def aclose(self) -> None:
         pass

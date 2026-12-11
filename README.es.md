@@ -258,14 +258,37 @@ Para que el asistente pueda leer un archivo de log, agrega su ruta absoluta a `/
 
 ## Conectar un cliente
 
-Claude Code:
+Dale a cada cliente su propio token, así el mensaje de aprobación te dice quién pidió la acción. La
+primera instalación crea uno llamado `claude-code`; crea más ejecutando el instalador de nuevo con
+`--add-client <nombre>` (por ejemplo `codex` o `n8n`). El token se muestra una sola vez; ejecutarlo de
+nuevo con el mismo nombre lo reemplaza.
+
+Claude Code (`-s user` lo deja disponible en todas las carpetas):
 
 ```bash
 claude mcp add --transport http proxmox http://<servidor-mcp>:8765/mcp \
-  --header "Authorization: Bearer <token>"
+  --header "Authorization: Bearer <token>" -s user
+```
+
+Codex (`~/.codex/config.toml`, con el token en la variable de entorno `PROXMOX_MCP_TOKEN`):
+
+```toml
+[mcp_servers.proxmox]
+url = "http://<servidor-mcp>:8765/mcp"
+bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 ```
 
 Usa `https://` una vez que configures `tls_cert` y `tls_key`. Cualquier cliente que hable Streamable HTTP y pueda enviar un token bearer funciona igual.
+
+## Mensajes de aprobación en Telegram
+
+Cada solicitud llega como un mensaje con el destino, la acción, el comando o los cambios exactos en un
+bloque de código, el motivo que dio el modelo (marcado como no verificado), si se toma snapshot antes,
+cuándo vence, el token de cliente que la pidió y el nombre que la aplicación cliente declara de sí
+misma (lo que prueba quién es, es el token; el nombre de la aplicación es autodeclarado). Al apretar un
+botón se actualiza ese mismo mensaje (aprobado, rechazado, terminado o fallido, y por quién) y el
+resultado llega como respuesta a él. Todo lo que viene del modelo, de un guest o de un comando se
+escapa, así que no puede agregar formato ni enlaces.
 
 ## Exposición
 
