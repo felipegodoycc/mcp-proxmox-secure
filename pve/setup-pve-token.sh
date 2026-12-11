@@ -37,5 +37,5 @@ done
 pveum acl modify / -token 'mcp@pve!read' -role MCPRead
 pveum acl modify /vms -token 'mcp@pve!ops' -role MCPOps
 # storage_content: Proxmox lists guest disks only with Datastore.Audit on the storage and VM.Config.Disk on the guest
-pveum acl modify /storage -token 'mcp@pve!ops' -role PVEDatastoreAuditor
+pveum acl modify /storage -token 'mcp@pve!ops' -role MCPRead
 echo "Token file format: mcp@pve!read=<secret> (one line)"
