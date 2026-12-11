@@ -56,6 +56,7 @@ esac""",
 case $1 in
 guest) if [[ $2 == cmd ]]; then [[ -f $STATE/no-agent-$3 ]] && exit 2; exit 0; fi ;;
 set) echo "qm $*" >>"$LOG"; exit 0 ;;
+reboot) echo "qm $*" >>"$LOG"; rm -f "$STATE/no-agent-$2"; exit 0 ;;
 esac
 out=$(VMID=$3 guest "${9}")  # qm guest exec <vmid> --timeout 600 -- bash -c <script>
 perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$out"
@@ -92,6 +93,9 @@ def env(tmp_path):
         "STATE": str(tmp_path),
         "TMPDIR": str(tmp_path),
     }
+
+
+CMD_NONE = [str(REPO / "pve/install.sh"), "--server", "none", "--mcp-ip", "192.0.2.70", "--yes", "--out"]
 
 
 def run(env, out, *args):
@@ -377,3 +381,40 @@ def test_runs_without_a_checkout(env, tmp_path):
     assert r.returncode == 0, r.stderr
     assert "downloading file://" in r.stdout
     assert set(tomllib.loads((out / "config.toml").read_text())["guests"]) == {"103"}
+
+
+def test_vm_without_agent_rebooted_on_request_is_paired(env, tmp_path):
+    import pty
+
+    (tmp_path / "no-agent-105").touch()
+    token = tmp_path / "tg"
+    token.write_text("123:abc\n")
+    master, slave = pty.openpty()
+    os.write(master, b"yes\nyes\n")  # turn on the agent option, then reboot
+    r = subprocess.run(
+        [
+            *CMD_NONE,
+            str(tmp_path / "cfg"),
+            "--guests",
+            "103,105",
+            "--ops-guests",
+            "none",
+            "--telegram-token-file",
+            str(token),
+            "--telegram-chat-id",
+            "1",
+            "--telegram-approver",
+            "1",
+        ],
+        env=env,
+        stdin=slave,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    os.close(master)
+    os.close(slave)
+    assert r.returncode == 0, r.stderr
+    log = Path(env["LOG"]).read_text()
+    assert "qm set 105 --agent enabled=1" in log and "qm reboot 105" in log
+    assert set(tomllib.loads((tmp_path / "cfg/config.toml").read_text())["guests"]) == {"103", "105"}

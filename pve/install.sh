@@ -261,10 +261,30 @@ if ((${#no_agent[@]})); then
   For each of them:$([[ $enable == yes ]] || printf '\n    on its node:      qm set <vmid> --agent enabled=1')
     inside the VM:    apt install -y qemu-guest-agent && systemctl enable --now qemu-guest-agent
     then:             qm reboot <vmid>   (from Proxmox, not from inside: it adds the agent's device)
-  and run this installer again to pair them. Going on with the others.
 EOF
-	keep=()
-	for vmid in "${chosen[@]}"; do [[ " ${no_agent[*]} " == *" $vmid "* ]] || keep+=("$vmid"); done
+	reboot=no
+	if [[ $enable == yes ]]; then
+		ask "Once the package is installed inside them, reboot ${no_agent[*]} from Proxmox now and pair them in this run? (yes/no)" reboot no
+	fi
+	if [[ $reboot == yes ]]; then
+		for vmid in "${no_agent[@]}"; do
+			echo "  $vmid: rebooting"
+			on_node "${g_node[$vmid]}" qm reboot "$vmid" --timeout 300 >/dev/null || echo "  $vmid: reboot failed" >&2
+		done
+		for vmid in "${no_agent[@]}"; do
+			for _ in $(seq 36); do on_node "${g_node[$vmid]}" qm guest cmd "$vmid" ping &>/dev/null && break; sleep 5; done
+		done
+	fi
+	keep=() still=()
+	for vmid in "${chosen[@]}"; do
+		if [[ " ${no_agent[*]} " != *" $vmid "* ]] ||
+			{ [[ $reboot == yes ]] && on_node "${g_node[$vmid]}" qm guest cmd "$vmid" ping &>/dev/null; }; then
+			keep+=("$vmid")
+		else
+			still+=("$vmid")
+		fi
+	done
+	((${#still[@]} == 0)) || echo "  Not paired in this run (no agent answering): ${still[*]}. Run the installer again once they have it."
 	chosen=("${keep[@]}")
 	((${#chosen[@]})) || die "no guest left to pair"
 fi
