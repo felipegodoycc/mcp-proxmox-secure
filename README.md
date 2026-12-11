@@ -15,6 +15,8 @@
 
 </div>
 
+<p align="center"><img src="docs/img/flow.svg" alt="Flow of a read and of a change through mcp-proxmox-secure" width="100%"></p>
+
 An [MCP](https://modelcontextprotocol.io) server that lets Claude and other AI assistants **look inside your Proxmox VE guests and fix what runs there**: read logs, service status, containers and pending updates on their own, and restart services, upgrade packages or run commands **only after you approve the exact action in Telegram**, with a snapshot taken first.
 
 Built for homelabs and small clusters where you want an assistant to do the debugging legwork, without handing it root.
@@ -34,17 +36,7 @@ It works the same with interactive clients (Claude Code, Claude Desktop) and una
 
 ## How it works
 
-```mermaid
-flowchart LR
-    C[MCP clients<br/>Claude Code, agents] -->|Bearer token| S[mcp-proxmox-secure<br/>level check]
-    S -->|level 0: read| R[Proxmox API<br/>read token]
-    S -->|level 0: read| G1[Guest: mcp-read<br/>fixed commands]
-    S -->|level 2: queue| Q[(Pending actions)]
-    Q --> T[Telegram<br/>Approve / Reject]
-    T -->|approved| E[Executor]
-    E -->|snapshot, power, rollback| O[Proxmox API<br/>ops token]
-    E -->|approved command| G2[Guest: mcp-ops<br/>root]
-```
+The diagram at the top shows both paths: reads go straight to Proxmox, the guest or Home Assistant, while changes wait in a queue until you approve them in Telegram and a snapshot is taken.
 
 Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_keys` to one script each, only accepted from the MCP server's IP:
 
