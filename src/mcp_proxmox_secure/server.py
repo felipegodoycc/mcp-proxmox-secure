@@ -126,6 +126,8 @@ class Ops:
 
     def __init__(self, cfg: Config, pve: PVE, ssh: SSH, store: Store, telegram: Telegram, audit: Audit) -> None:
         self.cfg, self.pve, self.ssh, self.store, self.tg, self.audit = cfg, pve, ssh, store, telegram, audit
+        self.node_poll_s, self.node_poll_max = 60, 180  # watch a node cycle for up to 3 hours
+        self._watchers: set[asyncio.Task[None]] = set()
 
     def client(self, ctx: Context) -> str:
         return client_for((ctx.headers or {}).get("authorization"), self.cfg.clients) or "unknown"
@@ -226,12 +228,38 @@ class Ops:
             raise ToolError(str(e)) from e
         return res.exit_code, redact(res.output)
 
+    async def watch_node(self, node: str, action_id: str) -> None:
+        """Tell Telegram how a node cycle ended. SSH fails while the node reboots: keep asking.
+
+        shortcut: the watch lives in this process; if the server restarts mid-cycle (e.g. its LXC
+        migrates off the node) nobody is told, and node_maintenance_status is the way to look.
+        """
+        for _ in range(self.node_poll_max):
+            await asyncio.sleep(self.node_poll_s)
+            try:
+                code, out = await self.node_cmd(node, "status")
+            except ToolError:
+                continue
+            state = next((line.split()[1:] for line in out.splitlines() if line.startswith("state: ")), [])
+            if code == 0 and state and state[0] in ("completed", "failed"):
+                self.audit.write(tool="node_upgrade", action_id=action_id, node=node, outcome=state[0])
+                await self.tg.notify(f"Node {node} maintenance ({action_id}) {state[0]}: {' '.join(state[2:])}")
+                return
+        await self.tg.notify(
+            f"Node {node} maintenance ({action_id}): no result after watching; check node_maintenance_status"
+        )
+
     async def execute(self, a: Action) -> str:
         if a.kind == "node_upgrade":
             # only starts the cycle: it runs on the node, and may move this server's own LXC away
             p = a.params
             code, out = await self.node_cmd(p["node"], "start", "yes" if p["reboot"] else "no", *p["allow_stay"])
-            return out if code == 0 else f"FAILED: exit code {code}: {out}"
+            if code != 0:
+                return f"FAILED: exit code {code}: {out}"
+            task = asyncio.create_task(self.watch_node(p["node"], a.id))
+            self._watchers.add(task)
+            task.add_done_callback(self._watchers.discard)
+            return out
         path = await self.pve.guest_path(a.vmid)
         if a.kind == "guest_config":
             config = await self.pve.get(f"{path}/config")
@@ -584,6 +612,7 @@ def build(ops: Ops) -> MCPServer:
         try:
             ha = await pve.get("/cluster/ha/status/current")
             vms = await pve.get("/cluster/resources", type="vm")
+            nodes = await pve.get("/cluster/resources", type="node")
             updates = await pve.get(f"/nodes/{node}/apt/update")
         except PVEError as e:
             raise ToolError(str(e)) from e
@@ -592,6 +621,16 @@ def build(ops: Ops) -> MCPServer:
         here = [v for v in vms if v.get("node") == node and v.get("status") == "running"]
         stop = sorted(f"{v['vmid']} {v.get('name', '')}".strip() for v in here if str(v["vmid"]) not in ha_ids)
         pkgs = [u.get("Package", "?") for u in updates]
+        # Memory: what the leaving HA guests may use (their configured maximum) against what the other
+        # online nodes have free now. Node "used" includes the ZFS ARC, which shrinks under pressure.
+        leaving = {s.split(":")[-1] for s in ha_here if s not in allow_stay}
+        need = sum(v.get("maxmem", 0) for v in here if str(v["vmid"]) in leaving)
+        free = sum(n.get("maxmem", 0) - n.get("mem", 0) for n in nodes
+                   if n.get("node") != node and n.get("status") == "online")  # fmt: skip
+        gib = 1024**3
+        memory = f"Memory: leaving HA guests up to {need / gib:.1f} GiB, free on other nodes {free / gib:.1f} GiB"
+        if need > free:
+            memory = "WARNING, MAY NOT FIT. " + memory + " (ZFS ARC counts as used and can shrink)"
         what = "\n".join([
             f"upgrade node {node} ({host}): maintenance mode, apt dist-upgrade, "
             + ("reboot if a newer kernel is installed" if reboot else "no reboot"),
@@ -599,6 +638,7 @@ def build(ops: Ops) -> MCPServer:
             f"HA services that migrate away: {', '.join(s for s in ha_here if s not in allow_stay) or 'none'}",
             f"HA services that stay (stopped during a reboot): {', '.join(allow_stay) or 'none'}",
             f"Running non-HA guests (stopped during a reboot, started again if onboot): {', '.join(stop) or 'none'}",
+            memory,
         ])  # fmt: skip
         params = {"node": node, "reboot": reboot, "allow_stay": allow_stay}
         return await ops.request(ctx, "node_upgrade", 0, "node_upgrade", params, reason, what, target=f"node {node}")

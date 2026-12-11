@@ -192,7 +192,9 @@ de HA, espera a que sus servicios HA migren, ejecuta `apt-get dist-upgrade` cons
 configuración existentes, reinicia solo si se instaló un kernel más nuevo (y `reboot` es true) y luego
 desactiva el modo mantenimiento para que los servicios vuelvan. `node_maintenance_status` muestra el
 estado y el log. El mensaje de aprobación lista las actualizaciones pendientes, los servicios HA que se
-moverán y los guests sin HA encendidos que un reinicio detiene.
+moverán, los guests sin HA encendidos que un reinicio detiene y la memoria que esos guests HA pueden
+necesitar frente a la libre en los otros nodos (es un aviso, porque el ARC de ZFS cuenta como usado).
+El servidor sigue el ciclo hasta tres horas y avisa en Telegram cómo terminó.
 
 - De a un nodo: el nodo se niega a iniciar un ciclo si el cluster no tiene quórum, si algún nodo está
   caído o si otro nodo ya está en mantenimiento.

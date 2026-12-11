@@ -46,6 +46,7 @@ class FakeSSH:
         self.reads: list[tuple[str, ...]] = []
         self.ops_calls: list[str] = []
         self.node_calls: list[tuple[str, ...]] = []
+        self.node_status: list[Result] = []  # replies to "status", in order
 
     async def read(self, host: str, *words: str) -> Result:
         if not all(_WORD.match(w) for w in words):
@@ -61,6 +62,8 @@ class FakeSSH:
         if not all(_WORD.match(w) for w in words):
             raise ValueError("invalid word")
         self.node_calls.append((host, *words))
+        if words[0] == "status" and self.node_status:
+            return self.node_status.pop(0)
         return Result(0, "maintenance cycle started on node1")
 
 
