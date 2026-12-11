@@ -77,9 +77,10 @@ La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo 
 En cualquier nodo del cluster, como root:
 
 ```bash
-git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-secure
-/root/mcp-proxmox-secure/pve/install.sh --server lxc
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- --server lxc
 ```
+
+Descarga el proyecto en cada ejecución, así que siempre corres la última versión; pon `MCP_REF=<tag o commit>` antes para fijar una. Usa `bash -c "$(curl ...)"` y no `curl ... | bash`: los menús necesitan tu terminal. Como con cualquier script que corres como root, puedes leerlo antes. También sirve clonar: `git clone` del repositorio y ejecutar `pve/install.sh` desde ahí.
 
 El instalador, ejecutado desde el nodo:
 
@@ -121,8 +122,7 @@ Corre **una sola** instancia por bot de Telegram: dos servidores leyendo el mism
 ### Paso 1, en un nodo: preparar el cluster y los guests
 
 ```bash
-git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-secure
-/root/mcp-proxmox-secure/pve/install.sh --server none --mcp-ip <IP de la máquina que correrá el servidor>
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- --server none --mcp-ip <IP de la máquina que correrá el servidor>
 ```
 
 Hace todo menos instalar el servidor (incluye las preguntas de Telegram y el token de cliente) y deja la configuración en `/root/mcp-proxmox-secure-config`. `--mcp-ip` importa: cada guest solo acepta las llaves del MCP desde esa dirección.

@@ -328,3 +328,52 @@ def test_vm_without_guest_agent_is_skipped_with_instructions(env, tmp_path):
     assert "apt install -y qemu-guest-agent" in r.stdout
     assert set(tomllib.loads((tmp_path / "cfg/config.toml").read_text())["guests"]) == {"103"}
     assert "qm set" not in Path(env["LOG"]).read_text()  # unattended: config left alone
+
+
+def test_runs_without_a_checkout(env, tmp_path):
+    """bash -c "$(curl .../install.sh)": the installer fetches the project and runs from it."""
+    tarball = tmp_path / "src.tar.gz"
+    subprocess.run(
+        [
+            "tar",
+            "-czf",
+            str(tarball),
+            "--exclude=.git",
+            "--exclude=.venv",
+            "--transform",
+            "s,^\\.,mcp-proxmox-secure-main,",
+            "-C",
+            str(REPO),
+            ".",
+        ],
+        check=True,
+    )
+    script = (REPO / "pve/install.sh").read_text()
+    out = tmp_path / "cfg"
+    r = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "bash",
+            "--server",
+            "none",
+            "--mcp-ip",
+            "192.0.2.70",
+            "--out",
+            str(out),
+            "--yes",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+        ],
+        env={**env, "MCP_SOURCE_URL": tarball.as_uri()},
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        cwd=tmp_path,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "downloading file://" in r.stdout
+    assert set(tomllib.loads((out / "config.toml").read_text())["guests"]) == {"103"}

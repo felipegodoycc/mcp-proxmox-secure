@@ -15,12 +15,26 @@
 # Run it again, from any node, to pair more guests: keys, tokens and settings are reused.
 set -euo pipefail
 
-repo=$(cd "$(dirname "$0")/.." && pwd)
+# Run without a checkout, e.g. bash -c "$(curl -fsSL .../pve/install.sh)": fetch the whole project
+# (guest scripts, server source) at MCP_REF, default main, and run the installer from it.
+self=${BASH_SOURCE[0]:-}
+if [[ -z $self || ! -f $(dirname "$self")/../guest/mcp-guest-read ]]; then
+	src=${MCP_SOURCE_URL:-https://github.com/felipegodoycc/mcp-proxmox-secure/archive/${MCP_REF:-main}.tar.gz}
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	echo "==> downloading $src"
+	curl -fsSL "$src" | tar -xz -C "$tmp" --strip-components=1
+	status=0
+	bash "$tmp/pve/install.sh" "$@" || status=$?
+	exit "$status"
+fi
+
+repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver=''
 
 usage() {
-	sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '3,15p' "$repo/pve/install.sh" | sed 's/^# \{0,1\}//'
 	cat <<'EOF'
 Options:
   --server lxc|node|none     where the server runs (default: ask)
