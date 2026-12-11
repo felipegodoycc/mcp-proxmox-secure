@@ -31,8 +31,11 @@ esac""",
     "pveum": r"""
 echo "pveum $*" >>"$LOG"
 case "$*" in
-*"token list"*) echo '[]' ;;
-*"token add"*) echo '{"value":"secret-'"$5"'"}' ;;
+*"token list"*) printf '['
+  for t in read ops; do [[ -f $STATE/tok-$t ]] && printf '{"tokenid":"%s"},' "$t"; done
+  echo '{}]' ;;
+*"token add"*) touch "$STATE/tok-$5"; echo '{"value":"secret-'"$5"'"}' ;;
+*"token remove"*) rm -f "$STATE/tok-$5" ;;
 esac""",
     # Fake guest: answers the few scripts install.sh sends.
     "guest": r"""
@@ -191,6 +194,20 @@ def test_server_in_new_lxc_then_rerun_reads_config_from_it(env, tmp_path):
     cfg = ct_config(tmp_path)
     assert set(cfg["guests"]) == {"103", "105"} and cfg["telegram"]["approver_ids"] == [42]
     assert "Bearer " not in r.stdout  # client token kept
+
+    # third run: nothing new to pair, only change the approvers; the server is updated again
+    r = subprocess.run(
+        [*lxc, "--replicate-to", "nodo1", "--guests", "none", "--telegram-approver", "42, 43"],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "only updated" in r.stdout
+    cfg = ct_config(tmp_path)
+    assert set(cfg["guests"]) == {"103", "105"} and cfg["telegram"]["approver_ids"] == [42, 43]
+    assert Path(env["LOG"]).read_text().count("guest 110: /root/mcp-proxmox-secure-src/pve/install") == 3
 
 
 def test_lxc_cannot_pair_itself(env, tmp_path):
@@ -418,3 +435,42 @@ def test_vm_without_agent_rebooted_on_request_is_paired(env, tmp_path):
     log = Path(env["LOG"]).read_text()
     assert "qm set 105 --agent enabled=1" in log and "qm reboot 105" in log
     assert set(tomllib.loads((tmp_path / "cfg/config.toml").read_text())["guests"]) == {"103", "105"}
+
+
+def test_lost_token_secrets_are_replaced_only_when_asked(env, tmp_path):
+    (tmp_path / "tok-read").touch()
+    (tmp_path / "tok-ops").touch()
+    r = run(env, tmp_path / "cfg", "--guests", "103", "--ops-guests", "none")
+    assert r.returncode != 0 and "--rotate-tokens" in r.stderr
+    assert "token remove" not in Path(env["LOG"]).read_text()
+
+    r = run(env, tmp_path / "cfg", "--guests", "103", "--ops-guests", "none", "--rotate-tokens")
+    assert r.returncode == 0, r.stderr
+    assert "token remove mcp@pve read" in Path(env["LOG"]).read_text()
+    assert (tmp_path / "cfg/secrets/pve-ops-token").read_text() == "mcp@pve!ops=secret-ops\n"
+
+
+def test_reconfigure_telegram_keeps_what_is_left_empty(env, tmp_path):
+    import pty
+
+    out = tmp_path / "cfg"
+    tg = ["--telegram-chat-id", "-100", "--telegram-approver", "42"]
+    assert run(env, out, "--guests", "103", "--ops-guests", "none", *tg).returncode == 0
+    (out / "secrets/telegram-bot-token").write_text("old\n")
+
+    master, slave = pty.openpty()
+    os.write(master, b"\n-200\n\n")  # token: keep, chat id: new, approvers: keep
+    r = subprocess.run(
+        [*CMD_NONE, str(out), "--guests", "none", "--reconfigure", "telegram"],
+        env=env,
+        stdin=slave,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    os.close(master)
+    os.close(slave)
+    assert r.returncode == 0, r.stderr
+    cfg = tomllib.loads((out / "config.toml").read_text())
+    assert cfg["telegram"]["chat_id"] == -200 and cfg["telegram"]["approver_ids"] == [42]
+    assert (out / "secrets/telegram-bot-token").read_text() == "old\n"
