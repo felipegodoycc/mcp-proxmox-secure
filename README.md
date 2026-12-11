@@ -249,14 +249,58 @@ To let the assistant read a log file, add its absolute path to `/etc/mcp-guest/l
 
 ## Connect a client
 
-Claude Code:
+Give every client its own token, so the approval message tells you who asked. The first install
+creates one named `claude-code`; create more by running the installer again with
+`--add-client <name>` (for example `codex` or `n8n`). The token is shown once; running it again for
+the same name replaces it.
+
+Claude Code (`-s user` makes it available in every folder):
 
 ```bash
 claude mcp add --transport http proxmox http://<mcp-server>:8765/mcp \
-  --header "Authorization: Bearer <token>"
+  --header "Authorization: Bearer <token>" -s user
+```
+
+Codex (`~/.codex/config.toml`, token in the `PROXMOX_MCP_TOKEN` environment variable):
+
+```toml
+[mcp_servers.proxmox]
+url = "http://<mcp-server>:8765/mcp"
+bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 ```
 
 Use `https://` once you set `tls_cert` and `tls_key`. Any client that speaks Streamable HTTP and can send a bearer token works the same way.
+
+### n8n
+
+n8n has two MCP nodes, and they behave differently here
+([n8n docs](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-langchain.mcpclient)):
+
+- **MCP Client Tool**, attached to an AI Agent node: the model reads the tool schemas and fills in
+  every argument, `explanation` and `reason` included. Nothing special to do.
+- **MCP Client**, a regular workflow step with no agent: you pick the tool and type its parameters
+  yourself. Every tool that needs approval requires `explanation` and `reason`, so a workflow that
+  leaves them out fails with a validation error (workflows built before `explanation` existed
+  break this way). Fill them in yourself. Telegram still labels them "written by the model,
+  unverified", although here the workflow's author wrote them.
+
+> [!WARNING]
+> With the MCP Client node, the explanation is fixed text in the workflow and nothing checks that it
+> matches the parameters. Judge the action and command in the approval message, not the explanation.
+
+## Approval messages in Telegram
+
+Each request arrives as one message with the target, the action, the exact command or changes in a
+code block, what it does (for the fixed tools, a fixed text from the server), the model's
+explanation of what it will do (every tool that needs approval requires an `explanation` argument;
+marked as unverified), the model's reason (marked as unverified), whether a snapshot is taken first, when it
+expires, the client token that asked and the name the client application reports about itself (the
+token is what proves it; the application name is self-reported). Pressing a button updates that same
+message (approved, rejected, done or failed, and by whom) and removes its buttons, so a decided
+request cannot be pressed again; the result arrives as a reply to it. A request that expires keeps
+its buttons until someone presses one, which only marks it as expired.
+Everything that comes from the model, a guest or a command is escaped, so it cannot add formatting
+or links.
 
 ## Exposure
 

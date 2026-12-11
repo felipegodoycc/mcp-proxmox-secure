@@ -24,6 +24,8 @@ import httpx
 
 log = logging.getLogger(__name__)
 
+Decision = Callable[[str, bool, str, "int | None"], Awaitable[None]]
+
 PENDING, RUNNING, DONE, FAILED, REJECTED, EXPIRED = "pending", "running", "done", "failed", "rejected", "expired"
 
 
@@ -112,23 +114,46 @@ class Telegram:
             raise RuntimeError(f"telegram {method}: {body.get('description', resp.status_code)}")
         return body["result"]
 
+    # Messages are Telegram HTML. Every value that comes from the model, a guest or a command is
+    # escaped with html.escape by the caller, so it cannot inject formatting or links.
     async def ask(self, a: Action) -> None:
-        # Plain text (no parse_mode): the model-written reason cannot inject formatting or links.
         await self._call(
             "sendMessage",
             chat_id=self.chat_id,
             text=a.summary,
+            parse_mode="HTML",
+            link_preview_options={"is_disabled": True},
             reply_markup={"inline_keyboard": [[
-                {"text": "Approve", "callback_data": f"approve:{a.id}"},
-                {"text": "Reject", "callback_data": f"reject:{a.id}"},
+                {"text": "✅ Approve", "callback_data": f"approve:{a.id}"},
+                {"text": "❌ Reject", "callback_data": f"reject:{a.id}"},
             ]]},
         )  # fmt: skip
 
-    async def notify(self, text: str) -> None:
-        await self._call("sendMessage", chat_id=self.chat_id, text=text[:4000])
+    async def notify(self, text: str, reply_to: int | None = None) -> None:
+        payload: dict[str, Any] = {"parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        await self._call("sendMessage", chat_id=self.chat_id, text=text[:4000], **payload)
 
-    async def poll(self, on_decision: Callable[[str, bool, str], Awaitable[None]]) -> None:
-        """Long-poll button presses forever and hand valid ones to on_decision(action_id, approved, approver)."""
+    async def edit(self, message_id: int, text: str) -> None:
+        """Replace an approval message's text and remove its buttons. Best effort: failures are only logged.
+
+        editMessageText without reply_markup drops the inline keyboard. If the edit fails (e.g. the
+        text grew past Telegram's limit), the buttons are still removed so nobody presses them again.
+        """
+        try:
+            await self._call("editMessageText", chat_id=self.chat_id, message_id=message_id, text=text[:4000],
+                             parse_mode="HTML", link_preview_options={"is_disabled": True})  # fmt: skip
+        except Exception as e:
+            log.warning("could not edit message %s: %s", message_id, e)
+            try:
+                await self._call("editMessageReplyMarkup", chat_id=self.chat_id, message_id=message_id,
+                                 reply_markup={"inline_keyboard": []})  # fmt: skip
+            except Exception as e2:
+                log.warning("could not remove buttons from message %s: %s", message_id, e2)
+
+    async def poll(self, on_decision: Decision) -> None:
+        """Long-poll button presses forever; hand valid ones to on_decision(action_id, approved, approver, msg id)."""
         offset = 0
         while True:
             try:
@@ -143,7 +168,7 @@ class Telegram:
                 if q:
                     await self._handle(q, on_decision)
 
-    async def _handle(self, q: dict[str, Any], on_decision: Callable[[str, bool, str], Awaitable[None]]) -> None:
+    async def _handle(self, q: dict[str, Any], on_decision: Decision) -> None:
         user = q.get("from", {})
         chat = q.get("message", {}).get("chat", {}).get("id")
         verb, _, action_id = str(q.get("data", "")).partition(":")
@@ -161,6 +186,7 @@ class Telegram:
             return
         approver = f"telegram:{user.get('id')}:{user.get('username', '')}"
         # Run in the background so a long action does not stop other buttons from being handled.
-        task = asyncio.create_task(on_decision(action_id, verb == "approve", approver))
+        message_id = q.get("message", {}).get("message_id")
+        task = asyncio.create_task(on_decision(action_id, verb == "approve", approver, message_id))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
