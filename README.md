@@ -57,9 +57,9 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 
 | Level | Tools | Approval |
 | --- | --- | --- |
-| 0, read | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `action_status` | None |
+| 0, read | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `action_status` | None |
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
-| 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk` | Telegram, snapshot first for commands |
+| 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run` | Telegram, snapshot first for commands |
 | 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
 
 `guest_configure` requests guest configuration changes, including CPU, memory and
@@ -187,9 +187,35 @@ Everything the installer does can be done by hand: `pve/setup-pve-token.sh` crea
 `mcp@pve` gets two privilege-separated tokens that expire after 180 days:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` and `SDN.Audit` on `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` and the `VM.Config.*` privileges (CPU, memory, disk, network, options, hardware type, CD-ROM, cloud-init) on `/vms`, used only for approved `guest_configure` and `guest_resize_disk` requests. Proxmox still reserves host bind mounts, raw LXC keys, `args` and hook scripts to `root@pam`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` and the `VM.Config.*` privileges (CPU, memory, disk, network, options, hardware type, CD-ROM, cloud-init) and `VM.Replicate` on `/vms`, used only for approved `guest_configure`, `guest_resize_disk`, `replication_create` and `replication_run` requests. Every installer run brings these roles up to date. Proxmox still reserves host bind mounts, raw LXC keys, `args` and hook scripts to `root@pam`.
 
 Neither has `Sys.Modify` or console access.
+
+## Replication jobs
+
+`replication_status` shows every storage replication job, `storage_content` lists the volumes on a
+storage of one node (for example the replicated disks on the target), and two tools change jobs after
+approval in Telegram: `replication_create` adds a job for a guest to another node (local ZFS, schedule
+`*/15` by default, optional rate limit in MB/s) and `replication_run` runs an existing job now.
+There is no tool to delete a job or a volume: removing a job also deletes the copy on the target.
+
+**"No common base snapshot on volume(s)"** means the target holds a volume of that VMID with no
+snapshot in common with the source disk, so the incremental sync cannot continue. The usual cause is a
+guest that was destroyed and created again with the same VMID while its job (and the old copy on the
+target) stayed. Proxmox's own message suggests removing that volume on the target or deleting and
+re-creating the job. To repair it:
+
+1. `replication_status` and `storage_content(target node, storage, vmid)`: see the failing job and the
+   old volume on the target.
+2. On a node, as root (no tool does this, on purpose): `pvesr delete <job>`, which also deletes the copy
+   on the target; if the job is already gone but the volume is still listed, remove it on the target
+   node with `zfs destroy -r <pool>/<volume>` after checking that the guest runs elsewhere.
+3. `replication_create` for the guest and `replication_run` for the new job, then `replication_status`
+   until it shows a last sync and no failures.
+
+The installer warns when it creates a new server LXC whose VMID still has a job from an earlier guest.
+To avoid the problem, destroy guests with `pct destroy <vmid> --purge` or `qm destroy <vmid> --purge`,
+which also removes their replication jobs.
 
 ## Node maintenance (optional)
 

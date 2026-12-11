@@ -220,3 +220,58 @@ async def test_node_upgrade_warns_when_memory_may_not_fit(ops) -> None:
     summary = ops.tg.asked[0].summary
     assert "HA services that migrate away: ct:107" in summary
     assert "WARNING, MAY NOT FIT. Memory: leaving HA guests up to 6.0 GiB, free on other nodes 4.0 GiB" in summary
+
+
+def replication_pve(ops, jobs):
+    data = {
+        "vm": [{"vmid": 108, "name": "mcp", "type": "lxc", "node": "node1", "status": "running"}],
+        "/cluster/replication": jobs,
+        "/cluster/status": [{"type": "node", "name": "node1"}, {"type": "node", "name": "node2"}],
+        "/nodes/node2/storage/tank/content": [{"volid": "tank:subvol-108-disk-0", "vmid": 108, "size": 1}],
+    }
+
+    async def get(path, **params):
+        return data.get(params.get("type", path), [])
+
+    async def guest(vmid):
+        return data["vm"][0]
+
+    ops.pve.get, ops.pve.guest = get, guest
+
+
+@pytest.mark.anyio
+async def test_replication_create_and_run_need_approval(ops) -> None:
+    replication_pve(ops, [{"id": "108-0", "guest": 108, "target": "node3"}])
+    async with Client(build(ops)) as c:
+        same = await c.call_tool("replication_create", {"vmid": 108, "target": "node1", "reason": "restore HA"})
+        unknown = await c.call_tool("replication_create", {"vmid": 108, "target": "node9", "reason": "restore HA"})
+        res = await c.call_tool("replication_create", {"vmid": 108, "target": "node2", "reason": "restore HA"})
+        run = await c.call_tool("replication_run", {"job_id": "108-0", "reason": "sync now"})
+        missing = await c.call_tool("replication_run", {"job_id": "108-5", "reason": "sync now"})
+    assert same.is_error and unknown.is_error and missing.is_error
+    assert not res.is_error and not run.is_error and ops.pve.posts == []  # nothing ran yet
+    create, run_now = ops.tg.asked
+    assert "create replication job 108-1: node1 -> node2, schedule */15" in create.summary
+
+    await ops.decide(create.id, True, "telegram:7:felipe")
+    await ops.decide(run_now.id, True, "telegram:7:felipe")
+    assert ops.pve.posts == [
+        ("/cluster/replication", {"type": "local", "id": "108-1", "target": "node2", "schedule": "*/15"}),
+        ("/nodes/node1/replication/108-0/schedule_now", {}),
+    ]
+
+
+@pytest.mark.anyio
+async def test_replication_create_refuses_a_second_job_to_the_same_node(ops) -> None:
+    replication_pve(ops, [{"id": "108-0", "guest": 108, "target": "node2"}])
+    async with Client(build(ops)) as c:
+        res = await c.call_tool("replication_create", {"vmid": 108, "target": "node2", "reason": "restore HA"})
+    assert res.is_error and "already has a replication job" in res.content[0].text
+
+
+@pytest.mark.anyio
+async def test_storage_content_lists_volumes(ops) -> None:
+    replication_pve(ops, [])
+    async with Client(build(ops)) as c:
+        res = await c.call_tool("storage_content", {"node": "node2", "storage": "tank", "vmid": 108})
+    assert not res.is_error and "tank:subvol-108-disk-0" in res.content[0].text and ops.tg.asked == []

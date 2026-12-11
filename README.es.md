@@ -57,9 +57,9 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 
 | Nivel | Herramientas | Aprobación |
 | --- | --- | --- |
-| 0, lectura | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `action_status` | No |
+| 0, lectura | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `action_status` | No |
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
-| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk` | Telegram, con snapshot previo para comandos |
+| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
 
 A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; otros servicios del host quedan fuera.
@@ -180,9 +180,35 @@ Todo lo que hace el instalador se puede hacer a mano: `pve/setup-pve-token.sh` c
 `mcp@pve` recibe dos tokens con separación de privilegios que expiran a los 180 días:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` y `SDN.Audit` en `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) en `/vms`, usados solo en solicitudes aprobadas de `guest_configure` y `guest_resize_disk`. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) y `VM.Replicate` en `/vms`, usados solo en solicitudes aprobadas de `guest_configure`, `guest_resize_disk`, `replication_create` y `replication_run`. Cada ejecución del instalador pone estos roles al día. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts.
 
 Ninguno tiene `Sys.Modify` ni acceso a consola.
+
+## Jobs de replicación
+
+`replication_status` muestra todos los jobs de replicación, `storage_content` lista los volúmenes de un
+storage en un nodo (por ejemplo los discos replicados en el destino) y dos herramientas cambian jobs
+tras la aprobación en Telegram: `replication_create` agrega un job de un guest hacia otro nodo (ZFS
+local, cada `*/15` por defecto, límite opcional en MB/s) y `replication_run` ejecuta ya un job existente.
+No hay herramienta para borrar un job ni un volumen: borrar un job también borra la copia en el destino.
+
+**"No common base snapshot on volume(s)"** significa que el destino tiene un volumen de ese VMID sin
+ningún snapshot en común con el disco de origen, así que la sincronización incremental no puede seguir.
+La causa típica es un guest destruido y creado de nuevo con el mismo VMID mientras su job (y la copia
+vieja en el destino) seguían ahí. El propio mensaje de Proxmox sugiere borrar ese volumen en el destino
+o borrar y recrear el job. Para repararlo:
+
+1. `replication_status` y `storage_content(nodo destino, storage, vmid)`: ver el job que falla y el
+   volumen viejo en el destino.
+2. En un nodo, como root (ninguna herramienta lo hace, a propósito): `pvesr delete <job>`, que también
+   borra la copia en el destino; si el job ya no existe pero el volumen sigue listado, bórralo en el nodo
+   destino con `zfs destroy -r <pool>/<volumen>` tras confirmar que el guest corre en otro nodo.
+3. `replication_create` para el guest y `replication_run` para el job nuevo; luego `replication_status`
+   hasta que muestre una última sincronización y ningún fallo.
+
+El instalador avisa cuando crea un LXC nuevo para el servidor cuyo VMID todavía tiene un job de un
+guest anterior. Para evitarlo, destruye guests con `pct destroy <vmid> --purge` o
+`qm destroy <vmid> --purge`, que también elimina sus jobs de replicación.
 
 ## Mantenimiento de nodos (opcional)
 

@@ -5,14 +5,15 @@
 # to $OUT_DIR/secrets/ instead.
 #
 #   read token: everything the read tools need. No Sys.Modify, no console.
-#   ops token:  power and snapshots on guests only (approved actions, start, snapshot).
+#   ops token:  guests only: power, snapshots, configuration and replication jobs (approved actions,
+#               start, snapshot). Run it again to update the roles; existing tokens are kept.
 set -euo pipefail
 expire_days=${EXPIRE_DAYS:-180}
 expire=$(($(date +%s) + expire_days * 86400))
 
 role() { pveum role add "$1" -privs "$2" 2>/dev/null || pveum role modify "$1" -privs "$2"; }
 role MCPRead "Sys.Audit,Sys.Syslog,VM.Audit,VM.GuestAgent.Audit,Datastore.Audit,Pool.Audit,SDN.Audit"
-role MCPOps "VM.PowerMgmt,VM.Snapshot,VM.Snapshot.Rollback,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.Config.HWType,VM.Config.CDROM,VM.Config.Cloudinit"
+role MCPOps "VM.PowerMgmt,VM.Snapshot,VM.Snapshot.Rollback,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.Config.HWType,VM.Config.CDROM,VM.Config.Cloudinit,VM.Replicate"
 
 pveum user add mcp@pve --comment "mcp-proxmox-secure (API tokens only, no password)" 2>/dev/null || true
 pveum acl modify / -user mcp@pve -role MCPRead
@@ -20,7 +21,7 @@ pveum acl modify /vms -user mcp@pve -role MCPRead,MCPOps
 
 for t in read ops; do
 	if pveum user token list mcp@pve --output-format json | grep -q "\"tokenid\":\"$t\""; then
-		echo "token mcp@pve!$t already exists; remove it first to rotate it" >&2
+		echo "token mcp@pve!$t exists, kept (remove it first to rotate it)" >&2
 		continue
 	fi
 	echo "== mcp@pve!$t (expires in $expire_days days)"
