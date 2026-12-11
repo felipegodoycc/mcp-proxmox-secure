@@ -320,15 +320,25 @@ fi
 if ((new_ct)); then
 	say "creating LXC $ct"
 	pveam update >/dev/null || true
-	tpl=$(pveam available --section system | awk '$2 ~ /^debian-13-standard_/ {print $2}' | sort -V | tail -1)
-	[[ -n $tpl ]] || die "no Debian 13 template found with pveam available"
+	case $(uname -m) in
+		x86_64) template_arch=amd64 ;;
+		aarch64|arm64) template_arch=arm64 ;;
+		*) die "unsupported host architecture: $(uname -m)" ;;
+	esac
+	tpl=$(pveam available --section system | awk -v arch="$template_arch" '$2 ~ /^debian-13-standard_/ && $3 == arch {print $2}' | sort -V | tail -1)
+	[[ -n $tpl ]] || die "no Debian 13 template for $template_arch found with pveam available"
 	# shortcut: the template goes to the "local" storage of default installs; add an option if someone lacks it
 	pveam list local | grep -q "$tpl" || pveam download local "$tpl" >/dev/null
 	pct create "$ct" "local:vztmpl/$tpl" --hostname mcp-proxmox-secure --unprivileged 1 --features nesting=1 \
 		--cores 1 --memory 512 --swap 256 --rootfs "$ct_storage:4" --onboot 1 --start 1 \
 		--net0 "name=eth0,bridge=$ct_bridge,ip=$ct_ip,gw=$ct_gw" >/dev/null
 	g_type[$ct]=lxc g_node[$ct]=$local_node g_status[$ct]=running g_name[$ct]=mcp-proxmox-secure
-	for _ in $(seq 30); do in_guest "$ct" "ip -o addr show eth0 | grep -q 'inet '" 2>/dev/null && break; sleep 2; done
+	ready=0
+	for _ in $(seq 30); do
+		if in_guest "$ct" "ip -o addr show eth0 | grep -q 'inet '" 2>/dev/null; then ready=1; break; fi
+		sleep 2
+	done
+	((ready)) || die "LXC $ct did not start or acquire an IP; check pct status $ct and pct start $ct --debug"
 elif [[ $server == lxc ]] && in_guest "$ct" "test -f /etc/mcp-proxmox-secure/config.toml"; then
 	say "reading the current configuration from LXC $ct"
 	on_node "${g_node[$ct]}" pct exec "$ct" -- tar -C /etc -cz mcp-proxmox-secure | tar -xz -C "$work"
