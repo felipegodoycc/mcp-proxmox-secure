@@ -76,6 +76,18 @@ ask() { # ask <prompt> <var> [default|secret]: leaves the variable alone without
 	[[ -z $reply ]] || printf -v "$2" '%s' "$reply"
 }
 
+# valid <var> <regex> <what it must be> <prompt> [default]: asks again until the value matches
+valid() {
+	local -n v=$1
+	until [[ $v =~ $2 ]]; do
+		[[ -t 0 ]] || die "--${1//_/-} must be $3"
+		[[ -z $v ]] || echo "  '$v' is not valid: it must be $3" >&2
+		v=
+		ask "$4" "$1" "${5:-}"
+	done
+}
+ipv4='([0-9]{1,3}\.){3}[0-9]{1,3}'
+
 if [[ -z $server ]]; then
 	[[ -t 0 ]] || die "no terminal for the menu: pass --server lxc|node|none"
 	server=$(whiptail --title "mcp-proxmox-secure" --menu "Where should the MCP server run?" 14 76 3 \
@@ -144,18 +156,18 @@ put_file() {
 new_ct=0
 if [[ $server == lxc ]]; then
 	[[ -n $ct ]] || ask "VMID of the LXC for the server (an existing one, or a free VMID to create it)" ct "$(pvesh get /cluster/nextid)"
-	[[ $ct =~ ^[0-9]+$ ]] || die "--ct must be a VMID"
+	valid ct '^[0-9]+$' "a VMID" "VMID of the LXC for the server"
 	if [[ -n ${g_type[$ct]:-} ]]; then
 		[[ ${g_type[$ct]} == lxc && ${g_status[$ct]} == running ]] || die "guest $ct must be a running LXC"
 		# its address on the route towards this node: the one the guests will see
 		mcp_ip=$(in_guest "$ct" "ip -o route get ${node_ip[$local_node]:-1.1.1.1} | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'" | tr -d '[:space:]')
 	else
 		new_ct=1
-		[[ -n $ct_ip ]] || ask "Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)" ct_ip
-		[[ -n $ct_gw ]] || ask "Gateway" ct_gw
+		valid ct_ip "^$ipv4/([0-9]|[12][0-9]|3[0-2])\$" "an IPv4 address with its prefix length, e.g. 192.168.1.70/24" \
+			"Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)"
+		valid ct_gw "^$ipv4\$" "an IPv4 address, e.g. 192.168.1.1" "Gateway"
 		[[ -n $ct_bridge ]] || { ct_bridge=vmbr0; ask "Network bridge" ct_bridge vmbr0; }
 		[[ -n $ct_storage ]] || { ct_storage=local-zfs; ask "Storage for its disk (ZFS, to replicate it)" ct_storage local-zfs; }
-		[[ $ct_ip =~ ^[0-9.]+/[0-9]+$ && $ct_gw =~ ^[0-9.]+$ ]] || die "the new LXC needs --ct-ip ADDRESS/PREFIX and --ct-gw"
 		mcp_ip=${ct_ip%/*}
 	fi
 	[[ -n $ha ]] || { ha=yes; ask "Add the LXC to HA, so it restarts on another node if its node fails? (yes/no)" ha yes; }

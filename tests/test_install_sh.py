@@ -207,3 +207,79 @@ def test_lxc_cannot_pair_itself(env, tmp_path):
         stdin=subprocess.DEVNULL,
     )
     assert r.returncode != 0 and "own LXC" in r.stderr
+
+
+def test_asks_again_for_an_ip_without_prefix(env, tmp_path):
+    """Regression: an address typed without /prefix used to abort the installer."""
+    import pty
+
+    token = tmp_path / "tg"
+    token.write_text("123:abc\n")
+    master, slave = pty.openpty()
+    os.write(master, b"192.0.2.70\n192.0.2.70/24\n")
+    r = subprocess.run(
+        [
+            str(REPO / "pve/install.sh"),
+            "--server",
+            "lxc",
+            "--ct",
+            "110",
+            "--ct-gw",
+            "192.0.2.1",
+            "--ct-bridge",
+            "vmbr0",
+            "--ct-storage",
+            "local-zfs",
+            "--ha",
+            "no",
+            "--replicate-to",
+            "none",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+            "--telegram-token-file",
+            str(token),
+            "--telegram-chat-id",
+            "1",
+            "--telegram-approver",
+            "1",
+            "--yes",
+        ],
+        env=env,
+        stdin=slave,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    os.close(master)
+    os.close(slave)
+    assert r.returncode == 0, r.stderr
+    assert "'192.0.2.70' is not valid" in r.stderr
+    assert "ip=192.0.2.70/24" in Path(env["LOG"]).read_text()
+
+
+def test_rejects_ip_without_prefix_when_unattended(env, tmp_path):
+    r = subprocess.run(
+        [
+            str(REPO / "pve/install.sh"),
+            "--server",
+            "lxc",
+            "--ct",
+            "110",
+            "--ct-ip",
+            "192.0.2.70",
+            "--ct-gw",
+            "192.0.2.1",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+            "--yes",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode != 0 and "--ct-ip must be an IPv4 address with its prefix length" in r.stderr
