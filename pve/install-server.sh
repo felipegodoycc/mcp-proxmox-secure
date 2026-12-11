@@ -25,8 +25,9 @@ fi
 chown -R root:mcp-proxmox-secure "$out"
 find "$out" -type d -exec chmod 0750 {} +
 find "$out" -type f -exec chmod 0640 {} +
-chown mcp-proxmox-secure "$out/ssh/mcp-read" "$out/ssh/mcp-ops"
-chmod 0600 "$out/ssh/mcp-read" "$out/ssh/mcp-ops"
+for k in mcp-read mcp-ops mcp-node; do
+	if [[ -f $out/ssh/$k ]]; then chown mcp-proxmox-secure "$out/ssh/$k" && chmod 0600 "$out/ssh/$k"; fi
+done
 
 sed "s|/etc/mcp-proxmox-secure/config.toml|$config|" "$src/deploy/mcp-proxmox-secure.service" \
 	>/etc/systemd/system/mcp-proxmox-secure.service

@@ -48,6 +48,9 @@ class Config:
     approval_ttl_minutes: int
     snapshot_retention_days: int
     guests: dict[int, Guest] = field(default_factory=dict)
+    # node maintenance (optional): root key pinned to mcp-node-ops on every node, node name -> SSH address
+    ssh_node_key: str | None = None
+    nodes: dict[str, str] = field(default_factory=dict)
 
 
 def load(path: str | Path) -> Config:
@@ -67,6 +70,7 @@ def load(path: str | Path) -> Config:
         )
         for vmid, g in raw.get("guests", {}).items()
     }
+    nodes = raw.get("nodes", {})
     approvers = frozenset(int(i) for i in tg["approver_ids"])
     if not approvers:
         raise ValueError("telegram.approver_ids must list at least one Telegram user id")
@@ -92,4 +96,6 @@ def load(path: str | Path) -> Config:
         approval_ttl_minutes=int(tg.get("approval_ttl_minutes", 15)),
         snapshot_retention_days=int(raw.get("snapshots", {}).get("retention_days", 3)),
         guests=guests,
+        ssh_node_key=nodes.get("ssh_key"),
+        nodes=dict(nodes.get("hosts", {})) if nodes.get("ssh_key") else {},
     )

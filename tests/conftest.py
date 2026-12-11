@@ -45,6 +45,7 @@ class FakeSSH:
     def __init__(self) -> None:
         self.reads: list[tuple[str, ...]] = []
         self.ops_calls: list[str] = []
+        self.node_calls: list[tuple[str, ...]] = []
 
     async def read(self, host: str, *words: str) -> Result:
         if not all(_WORD.match(w) for w in words):
@@ -55,6 +56,12 @@ class FakeSSH:
     async def ops(self, host: str, command: str, timeout: int = 1800) -> Result:
         self.ops_calls.append(command)
         return Result(0, "restarted")
+
+    async def node(self, host: str, *words: str) -> Result:
+        if not all(_WORD.match(w) for w in words):
+            raise ValueError("invalid word")
+        self.node_calls.append((host, *words))
+        return Result(0, "maintenance cycle started on node1")
 
 
 class FakeTelegram:
@@ -95,5 +102,6 @@ def make_ops(tmp_path: Path) -> Ops:
         telegram_bot_token="t", telegram_chat_id=42, telegram_approvers=frozenset({7}),
         approval_ttl_minutes=15, snapshot_retention_days=3,
         guests={107: Guest(107, host="192.0.2.7"), 108: Guest(108)},
+        ssh_node_key="nk", nodes={"node1": "192.0.2.50"},
     )  # fmt: skip
     return Ops(cfg, FakePVE(), FakeSSH(), Store(cfg.state_db), FakeTelegram(), Audit(cfg.audit_log))  # type: ignore[arg-type]

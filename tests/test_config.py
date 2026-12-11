@@ -18,6 +18,13 @@ def test_example_config_loads(tmp_path: Path) -> None:
     assert cfg.guests[102].snapshot_before_changes is False
     assert cfg.pve_read_token == "secret"
     assert cfg.telegram_approvers == frozenset({123456789})
+    assert cfg.nodes == {} and cfg.ssh_node_key is None  # node maintenance is off unless configured
+
+    for line in ("# [nodes]", "# ssh_key", "# [nodes.hosts]", "# node1"):
+        text = text.replace(line, line[2:])
+    path.write_text(text)
+    cfg = config.load(path)
+    assert cfg.nodes == {"node1": "192.0.2.10"} and cfg.ssh_node_key == "/etc/mcp-proxmox-secure/ssh/mcp-node"
 
 
 def test_clients_are_required(tmp_path: Path) -> None:

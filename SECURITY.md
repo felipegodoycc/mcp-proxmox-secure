@@ -14,11 +14,12 @@ mcp-proxmox-secure gives an AI assistant access to your infrastructure. It is de
 | A client token leaks | Tokens are stored as SHA-256 digests, compared in constant time, and identify the client in the audit log. The server should only listen on a trusted network. | Whoever holds the token can read everything the read tools expose and can queue requests, which still need approval. |
 | The read SSH key leaks | The key is pinned to `mcp-guest-read` and accepted only from the server's IP (`from=` in `authorized_keys`). The guest validates every request again. | Read access to logs and status. |
 | The server is compromised | Dedicated user, systemd sandboxing, secrets in files readable only by the service, no `Sys.Modify` on the Proxmox tokens. | **The ops key gives root on every guest that trusts it, without approval.** The ops token can power off guests and roll back snapshots. Keep the server minimal and patched. Short-lived SSH certificates are on the roadmap. |
+| The server is compromised, with node maintenance on | The node key is pinned to `mcp-node-ops` (only `status` and `start`, no shell) and to the server's IP. A node refuses a new cycle while another node is in maintenance or the cluster is degraded. | Without approval, an attacker can upgrade and reboot one node at a time, stopping the guests that cannot migrate. Node maintenance is off unless you enable it. |
 | Someone presses Approve who should not | Only listed Telegram user ids, in the configured chat, before expiry. Each action can be claimed once. | Your Telegram account becomes an approval credential: protect it with 2FA. |
 | Secrets end up in model context | Best-effort masking of common secret patterns. No read tool opens configuration files. | Masking is pattern-based and can miss things. Whatever the tools return is sent to the model provider. |
 
 ## What is out of scope
 
 - Deleting guests, disks or storage, and changing firewall, permissions or cluster networking: no tool exists for these.
-- Proxmox host maintenance: not implemented.
+- Proxmox host administration beyond the optional node upgrade cycle (host services, storage, cluster configuration).
 - Public exposure: the server has no OAuth and is not meant to face the internet.

@@ -60,6 +60,7 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | 0, read | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `action_status` | None |
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
 | 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk` | Telegram, snapshot first for commands |
+| 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
 
 `guest_configure` requests guest configuration changes, including CPU, memory and
 network. Exact parameter values are sent to Telegram and the audit log; do not include
@@ -68,7 +69,7 @@ approval. `guest_resize_disk` requests a disk resize; the guest filesystem may n
 separate expansion. Proxmox may require additional storage or SDN permissions, and some
 VM changes take effect after restart. Neither operation automatically takes a snapshot.
 
-There is deliberately no tool to delete guests, disks or storage, or to change firewall rules, permissions or cluster networking. Proxmox host maintenance (node upgrades, host services) is out of scope for now.
+There is deliberately no tool to delete guests, disks or storage, or to change firewall rules, permissions or cluster networking. Node upgrades are optional and off by default; other host services are out of scope.
 
 Output from read tools goes through best-effort secret masking (passwords, tokens, keys, credentials in URLs). Reading a configuration file with credentials needs `guest_run_command`, so it needs your approval.
 
@@ -190,6 +191,30 @@ Everything the installer does can be done by hand: `pve/setup-pve-token.sh` crea
 
 Neither has `Sys.Modify` or console access.
 
+## Node maintenance (optional)
+
+With `--node-maintenance yes` the installer lets the server upgrade Proxmox nodes. `node_upgrade`
+(approval in Telegram) runs one cycle on one node: HA maintenance mode on, wait until its HA services
+have migrated away, `apt-get dist-upgrade` keeping existing config files, a reboot only if a newer
+kernel was installed (and `reboot` is true), then maintenance mode off so the services come back.
+`node_maintenance_status` shows the state and log. The approval message lists the pending updates,
+the HA services that will move and the running non-HA guests that a reboot stops.
+
+- One node at a time: the node refuses to start a cycle unless the cluster is quorate, every node is
+  online and no node is already in maintenance.
+- HA services that cannot leave the node (for example a container with a USB device and a strict node
+  affinity rule) must be listed in `allow_stay`, or the cycle gives up after 20 minutes, leaves
+  maintenance mode and upgrades nothing. They are stopped while the node reboots.
+- Make sure the other nodes have room for the services that move.
+- The cycle runs on the node (`systemd-run`), so it continues if the server's own LXC migrates away.
+
+How: a fourth SSH key, `mcp-node`, goes into root's `authorized_keys` on every node, pinned with
+`command="/usr/local/sbin/mcp-node-ops",restrict,from="<server IP>"`. That dispatcher accepts only
+`status` and `start`; it gives no shell. It is still a root key on your hypervisors held by the server:
+someone who takes over the server can, without Telegram, put one node at a time through an upgrade
+and reboot. Leave it off if that is not acceptable. Run the installer again with
+`--node-maintenance no` to remove the key from the nodes.
+
 ## Inside each guest
 
 To let the assistant read a log file, add its absolute path to `/etc/mcp-guest/logs.allow` on that guest. To make a guest read-only later, run the installer again for that guest without marking it for changes: its ops key is revoked.
@@ -221,7 +246,6 @@ Read [SECURITY.md](SECURITY.md) before you deploy. In short:
 
 - Short-lived SSH certificates signed only after approval, so a compromised server holds no standing root key.
 - MCP elicitation as an extra confirmation step for interactive clients.
-- Optional Proxmox host maintenance (node updates through maintenance mode, one node at a time).
 
 ## Development
 

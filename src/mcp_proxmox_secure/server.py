@@ -7,6 +7,8 @@ Levels:
                shut down, reboot or roll back a guest. These only queue the
                action; it runs after a person approves it in Telegram, and
                SSH actions take a snapshot first.
+  3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
+               reboot if needed), after approval, through mcp-node-ops on the node.
 Nothing here deletes guests, disks or storage, or changes firewall,
 permissions or cluster networking.
 """
@@ -55,6 +57,8 @@ AUTO_SNAPSHOT_PREFIX = "mcpauto-"
 Lines = Annotated[int, Field(ge=1, le=2000, description="How many lines, newest last (1-2000).")]
 Reason = Annotated[str, Field(min_length=5, max_length=500, description="Why this is needed; shown to the approver.")]
 Vmid = Annotated[int, Field(ge=100, le=999_999_999, description="Guest VMID.")]
+Node = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,63}$", description="Proxmox node name.")]
+HA_SID = re.compile(r"^(ct|vm):[0-9]+$")
 
 INSTRUCTIONS = """\
 Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
@@ -150,18 +154,20 @@ class Ops:
         return f"task {upid}: {status.get('exitstatus')}"
 
     async def request(self, ctx: Context, tool: str, vmid: int, kind: str, params: dict[str, Any], reason: str,
-                      what: str) -> str:  # fmt: skip
-        """Queue a level-2 action and ask for approval in Telegram."""
-        try:
-            g = await self.pve.guest(vmid)
-        except PVEError as e:
-            raise ToolError(str(e)) from e
+                      what: str, target: str | None = None) -> str:  # fmt: skip
+        """Queue an action and ask for approval in Telegram. target describes a non-guest target (a node)."""
+        if target is None:
+            try:
+                g = await self.pve.guest(vmid)
+            except PVEError as e:
+                raise ToolError(str(e)) from e
+            target = f"guest {vmid} ({g.get('name', '?')}, {g['type']} on {g['node']}, {g.get('status')})"
         snapshot = kind == "ssh" and self.cfg.guests[vmid].snapshot_before_changes
         ttl = self.cfg.approval_ttl_minutes
         client = self.client(ctx)
         summary = "\n".join([
             "mcp-proxmox-secure: approval needed",
-            f"Guest: {vmid} ({g.get('name', '?')}, {g['type']} on {g['node']}, {g.get('status')})",
+            f"Target: {target}",
             f"Action: {what}",
             f"Snapshot first: {'yes' if snapshot else 'no'}",
             f"Reason given by the model (unverified): {reason}",
@@ -208,7 +214,24 @@ class Ops:
         self.audit.write(tool="execute", action_id=a.id, vmid=a.vmid, outcome=status, result=result[-2000:])
         await self.tg.notify(f"Action {a.id} {status}.\n{result[-3000:]}")
 
+    def node_host(self, node: str) -> str:
+        if node not in self.cfg.nodes:
+            raise ToolError(f"node {node} is not set up for maintenance (installer option --node-maintenance yes)")
+        return self.cfg.nodes[node]
+
+    async def node_cmd(self, node: str, *words: str) -> tuple[int, str]:
+        try:
+            res = await self.ssh.node(self.node_host(node), *words)
+        except ValueError as e:
+            raise ToolError(str(e)) from e
+        return res.exit_code, redact(res.output)
+
     async def execute(self, a: Action) -> str:
+        if a.kind == "node_upgrade":
+            # only starts the cycle: it runs on the node, and may move this server's own LXC away
+            p = a.params
+            code, out = await self.node_cmd(p["node"], "start", "yes" if p["reboot"] else "no", *p["allow_stay"])
+            return out if code == 0 else f"FAILED: exit code {code}: {out}"
         path = await self.pve.guest_path(a.vmid)
         if a.kind == "guest_config":
             config = await self.pve.get(f"{path}/config")
@@ -524,6 +547,61 @@ def build(ops: Ops) -> MCPServer:
             raise ToolError("invalid snapshot name")
         return await ops.request(ctx, "guest_rollback", vmid, "rollback", {"snapshot": snapshot}, reason,
                                  f"roll back to snapshot {snapshot} (later changes are lost)")  # fmt: skip
+
+    # ---- Proxmox nodes: mcp-node-ops over the node key ----
+
+    @mcp.tool(annotations=READ)
+    async def node_maintenance_status(ctx: Context, node: Node) -> str:
+        """State and log of the last maintenance cycle (node_upgrade) on a node, and whether it needs a reboot."""
+        code, out = await ops.node_cmd(node, "status")
+        ops.audit.write(client=ops.client(ctx), tool="node_maintenance_status", level=0, node=node, exit=code)
+        if code != 0:
+            raise ToolError(f"node {node}: exit code {code}: {out.strip()}")
+        return out
+
+    @mcp.tool(annotations=IMPACT)
+    async def node_upgrade(
+        ctx: Context,
+        node: Node,
+        reason: Reason,
+        reboot: Annotated[bool, Field(description="Reboot if a newer kernel gets installed.")] = True,
+        allow_stay: Annotated[
+            list[str] | None, Field(max_length=20, description="HA services that cannot leave this node, e.g. ct:100.")
+        ] = None,
+    ) -> str:
+        """Request a full upgrade of one Proxmox node. Needs human approval; returns an action id.
+
+        The node goes into HA maintenance mode, its HA services migrate away (those in allow_stay
+        may stay; others must leave within 20 minutes or the cycle stops), then apt dist-upgrade,
+        then a reboot if a newer kernel was installed, then maintenance mode off and services come
+        back. Refused while another node is in maintenance or the cluster is not healthy. Follow it
+        with node_maintenance_status; upgrade one node at a time.
+        """
+        host = ops.node_host(node)
+        allow_stay = allow_stay or []
+        if any(not HA_SID.match(s) for s in allow_stay):
+            raise ToolError("allow_stay takes HA service ids like ct:100 or vm:101")
+        try:
+            ha = await pve.get("/cluster/ha/status/current")
+            vms = await pve.get("/cluster/resources", type="vm")
+            updates = await pve.get(f"/nodes/{node}/apt/update")
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        ha_here = sorted(h["sid"] for h in ha if h.get("type") == "service" and h.get("node") == node)
+        ha_ids = {h.get("sid", "").split(":")[-1] for h in ha if h.get("type") == "service"}
+        here = [v for v in vms if v.get("node") == node and v.get("status") == "running"]
+        stop = sorted(f"{v['vmid']} {v.get('name', '')}".strip() for v in here if str(v["vmid"]) not in ha_ids)
+        pkgs = [u.get("Package", "?") for u in updates]
+        what = "\n".join([
+            f"upgrade node {node} ({host}): maintenance mode, apt dist-upgrade, "
+            + ("reboot if a newer kernel is installed" if reboot else "no reboot"),
+            f"Pending updates ({len(pkgs)}): {', '.join(pkgs[:20])}{' ...' if len(pkgs) > 20 else ''}",
+            f"HA services that migrate away: {', '.join(s for s in ha_here if s not in allow_stay) or 'none'}",
+            f"HA services that stay (stopped during a reboot): {', '.join(allow_stay) or 'none'}",
+            f"Running non-HA guests (stopped during a reboot, started again if onboot): {', '.join(stop) or 'none'}",
+        ])  # fmt: skip
+        params = {"node": node, "reboot": reboot, "allow_stay": allow_stay}
+        return await ops.request(ctx, "node_upgrade", 0, "node_upgrade", params, reason, what, target=f"node {node}")
 
     @mcp.tool(annotations=READ)
     async def action_status(ctx: Context, action_id: Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]) -> str:

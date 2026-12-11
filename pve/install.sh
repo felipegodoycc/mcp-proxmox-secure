@@ -32,7 +32,7 @@ fi
 repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver='' reconfigure='' rotate_tokens=0
-add_guests=0
+add_guests=0 node_maint=''
 
 usage() {
 	sed -n '3,15p' "$repo/pve/install.sh" | sed 's/^# \{0,1\}//'
@@ -52,6 +52,8 @@ Options:
   --telegram-chat-id ID      chat where approval requests are posted (default: ask)
   --telegram-approver IDS    Telegram user ids allowed to approve, comma-separated (default: ask)
   --reconfigure telegram     ask the Telegram settings again, showing the current ones
+  --node-maintenance yes|no  let the MCP upgrade Proxmox nodes, one at a time, after approval (default: ask;
+                             keeps the current choice). Adds a root SSH key on every node, pinned to mcp-node-ops
   --rotate-tokens            replace the mcp@pve API tokens when their secrets are lost
   --out DIR                  with --server none: where to write the configuration (default /root/mcp-proxmox-secure-config)
   --yes                      do not ask for confirmation
@@ -77,6 +79,7 @@ while (($#)); do
 	--telegram-approver) tg_approver=$2; shift 2 ;;
 	--reconfigure) reconfigure=$2; shift 2 ;;
 	--rotate-tokens) rotate_tokens=1; shift ;;
+	--node-maintenance) node_maint=$2; shift 2 ;;
 	--guests) guests_arg=$2; shift 2 ;;
 	--ops-guests) ops_arg=$2; shift 2 ;;
 	--out) out=$2; shift 2 ;;
@@ -420,6 +423,44 @@ fi
 cp "${PVE_ROOT_CA:-/etc/pve/pve-root-ca.pem}" "$out/pve-root-ca.pem"
 touch "$out/ssh/known_hosts"
 
+# known_host <ip> <"type key">: pin a host key read from the host itself (no trust-on-first-use)
+known_host() {
+	grep -v "^$1 " "$out/ssh/known_hosts" >"$out/ssh/known_hosts.new" || true
+	echo "$1 $2" >>"$out/ssh/known_hosts.new" && mv "$out/ssh/known_hosts.new" "$out/ssh/known_hosts"
+}
+
+# ---- node maintenance (opt-in): a root key on the nodes that can only run mcp-node-ops ----
+if [[ -z $node_maint ]]; then # asked on the first run; later runs keep the choice unless the flag changes it
+	node_maint=no
+	if grep -q '^\[nodes\]' "$out/config.toml" 2>/dev/null; then node_maint=yes; fi
+	[[ -f $out/config.toml ]] || ask "Let the MCP upgrade Proxmox nodes, one at a time and only after Telegram approval? It adds a root SSH key on every node that can only run mcp-node-ops (yes/no)" node_maint "$node_maint"
+fi
+valid node_maint '^(yes|no)$' "yes or no" "Node maintenance (yes/no)"
+root=${MCP_NODE_ROOT:-} # tests install into a scratch directory
+if [[ $node_maint == yes ]]; then
+	[[ -f $out/ssh/mcp-node ]] || ssh-keygen -q -t ed25519 -N '' -C mcp-node -f "$out/ssh/mcp-node"
+	key_line="command=\"/usr/local/sbin/mcp-node-ops\",restrict,from=\"$mcp_ip\" $(cat "$out/ssh/mcp-node.pub")"
+fi
+for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do
+	# drop an earlier line first (with sed --follow-symlinks: on PVE it may be the cluster-wide file in /etc/pve/priv)
+	setup="touch $root/root/.ssh/authorized_keys && sed -i --follow-symlinks '/ mcp-node\$/d' $root/root/.ssh/authorized_keys"
+	if [[ $node_maint == yes ]]; then
+		say "node $n: installing mcp-node-ops"
+		setup+=" && echo '$(base64 -w0 "$repo/pve/mcp-node-ops")' | base64 -d >$root/usr/local/sbin/mcp-node-ops"
+		setup+=" && chmod 0755 $root/usr/local/sbin/mcp-node-ops"
+		setup+=" && echo '$(base64 -w0 "$repo/pve/mcp-node-resume.service")' | base64 -d >$root/etc/systemd/system/mcp-node-resume.service"
+		setup+=" && systemctl daemon-reload && systemctl enable mcp-node-resume.service >/dev/null 2>&1"
+		setup+=" && echo '$key_line' >>$root/root/.ssh/authorized_keys"
+		on_node "$n" bash -c "$setup" || die "could not set up node maintenance on $n"
+		hostkey=$(on_node "$n" cat "$root/etc/ssh/ssh_host_ed25519_key.pub" | awk '{print $1, $2}')
+		[[ -n $hostkey ]] || die "could not read the SSH host key of node $n"
+		known_host "${node_ip[$n]}" "$hostkey"
+	elif grep -q '^\[nodes\]' "$out/config.toml" 2>/dev/null; then
+		say "node $n: removing the mcp-node key"
+		on_node "$n" bash -c "$setup" || echo "   could not remove it from $n: delete the line ending in mcp-node in /root/.ssh/authorized_keys" >&2
+	fi
+done
+
 # ---- guest side ----
 guest_script=$(
 	cat <<'EOF'
@@ -449,8 +490,7 @@ for vmid in "${chosen[@]}"; do
 	ip=$(in_guest "$vmid" "ip -o route get $mcp_ip | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'" | tr -d '[:space:]')
 	hostkey=$(in_guest "$vmid" "cat /etc/ssh/ssh_host_ed25519_key.pub" | awk '{print $1, $2}')
 	[[ -n $ip && -n $hostkey ]] || { echo "   skipped: could not read its IP or SSH host key" >&2; failed+=("$vmid"); continue; }
-	grep -v "^$ip " "$out/ssh/known_hosts" >"$out/ssh/known_hosts.new" || true
-	echo "$ip $hostkey" >>"$out/ssh/known_hosts.new" && mv "$out/ssh/known_hosts.new" "$out/ssh/known_hosts"
+	known_host "$ip" "$hostkey"
 	echo "$vmid $ip" >>"$out/guests.list.new"
 	paired+=("$vmid")
 	echo "   paired at $ip ($(is_ops "$vmid" && echo "read + approved changes" || echo "read only"))"
@@ -474,6 +514,11 @@ else
 fi
 {
 	echo "# --- guests (generated by install.sh) ---"
+	if [[ $node_maint == yes ]]; then
+		printf '[nodes]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-node"\n\n[nodes.hosts]\n'
+		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
+		echo
+	fi
 	while read -r vmid ip; do printf '[guests.%s]\nhost = "%s"\n\n' "$vmid" "$ip"; done <"$out/guests.list"
 } >>"$config"
 # ---- client token and Telegram ----

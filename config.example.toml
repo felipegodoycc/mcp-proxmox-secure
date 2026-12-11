@@ -36,6 +36,13 @@ approval_ttl_minutes = 15
 [snapshots]
 retention_days = 3           # automatic "mcpauto-*" snapshots older than this are deleted
 
+# Optional node maintenance (installer option --node-maintenance yes): a root key on every node,
+# pinned there to /usr/local/sbin/mcp-node-ops. Without this section the node tools are unavailable.
+# [nodes]
+# ssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-node"
+# [nodes.hosts]
+# node1 = "192.0.2.10"
+
 # Guests reachable over SSH. Guests not listed here still work with the Proxmox API tools.
 [guests.101]
 host = "192.0.2.21"

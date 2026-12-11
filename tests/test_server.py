@@ -151,3 +151,28 @@ async def test_http_requires_a_known_token(ops) -> None:
         assert (await http.post("/mcp", headers={"Authorization": "Bearer wrong"})).status_code == 401
         assert (await http.post("/mcp", headers={"Authorization": f"Bearer {TOKEN}"})).status_code == 200
     assert client_for(f"Bearer {TOKEN}", ops.cfg.clients) == "claude-code"
+
+
+@pytest.mark.anyio
+async def test_node_upgrade_waits_for_approval_then_starts_the_cycle(ops) -> None:
+    async with Client(build(ops)) as c:
+        bad = await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly", "allow_stay": ["rm -rf"]})
+        unknown = await c.call_tool("node_upgrade", {"node": "node9", "reason": "monthly"})
+        res = await c.call_tool("node_upgrade", {"node": "node1", "reason": "monthly", "allow_stay": ["ct:100"]})
+    assert bad.is_error and unknown.is_error and not res.is_error
+    assert ops.ssh.node_calls == []  # nothing ran yet
+    action = ops.tg.asked[0]
+    assert "Target: node node1" in action.summary and "stay (stopped during a reboot): ct:100" in action.summary
+
+    await ops.decide(action.id, True, "telegram:7:felipe")
+    assert ops.ssh.node_calls == [("192.0.2.50", "start", "yes", "ct:100")]
+    assert ops.pve.posts == []  # no guest snapshot for a node action
+    assert ops.store.get(action.id).status == approvals.DONE
+
+
+@pytest.mark.anyio
+async def test_node_maintenance_status_reads_without_approval(ops) -> None:
+    async with Client(build(ops)) as c:
+        res = await c.call_tool("node_maintenance_status", {"node": "node1"})
+    assert not res.is_error
+    assert ops.ssh.node_calls == [("192.0.2.50", "status")] and ops.tg.asked == []

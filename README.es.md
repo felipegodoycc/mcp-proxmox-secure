@@ -60,8 +60,9 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | 0, lectura | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `action_status` | No |
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
 | 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk` | Telegram, con snapshot previo para comandos |
+| 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
 
-A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. El mantenimiento del host Proxmox (actualizar nodos, servicios del host) queda fuera por ahora.
+A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; otros servicios del host quedan fuera.
 
 La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo (contraseñas, tokens, llaves, credenciales en URLs). Leer un archivo de configuración con credenciales requiere `guest_run_command`, o sea, tu aprobación.
 
@@ -183,6 +184,31 @@ Todo lo que hace el instalador se puede hacer a mano: `pve/setup-pve-token.sh` c
 
 Ninguno tiene `Sys.Modify` ni acceso a consola.
 
+## Mantenimiento de nodos (opcional)
+
+Con `--node-maintenance yes` el instalador deja que el servidor actualice los nodos de Proxmox.
+`node_upgrade` (con aprobación en Telegram) ejecuta un ciclo en un nodo: activa el modo mantenimiento
+de HA, espera a que sus servicios HA migren, ejecuta `apt-get dist-upgrade` conservando los archivos de
+configuración existentes, reinicia solo si se instaló un kernel más nuevo (y `reboot` es true) y luego
+desactiva el modo mantenimiento para que los servicios vuelvan. `node_maintenance_status` muestra el
+estado y el log. El mensaje de aprobación lista las actualizaciones pendientes, los servicios HA que se
+moverán y los guests sin HA encendidos que un reinicio detiene.
+
+- De a un nodo: el nodo se niega a iniciar un ciclo si el cluster no tiene quórum, si algún nodo está
+  caído o si otro nodo ya está en mantenimiento.
+- Los servicios HA que no pueden salir del nodo (por ejemplo un contenedor con un USB y una regla de
+  afinidad estricta) deben ir en `allow_stay`; si no, el ciclo se rinde a los 20 minutos, sale del modo
+  mantenimiento y no actualiza nada. Esos servicios se detienen mientras el nodo reinicia.
+- Verifica que los otros nodos tengan espacio para los servicios que se mueven.
+- El ciclo corre en el nodo (`systemd-run`), así que sigue aunque el LXC del servidor migre.
+
+Cómo: una cuarta llave SSH, `mcp-node`, va al `authorized_keys` de root en cada nodo, amarrada con
+`command="/usr/local/sbin/mcp-node-ops",restrict,from="<IP del servidor>"`. Ese dispatcher acepta solo
+`status` y `start`; no da shell. Aun así es una llave root en tus hipervisores guardada en el servidor:
+quien tome el servidor puede, sin Telegram, actualizar y reiniciar un nodo a la vez. Déjalo apagado si
+eso no es aceptable. Ejecuta el instalador de nuevo con `--node-maintenance no` para quitar la llave de
+los nodos.
+
 ## Dentro de cada guest
 
 Para añadir guests a un servidor que ya está instalado y en ejecución, desde
@@ -229,7 +255,6 @@ Lee [SECURITY.md](SECURITY.md) (en inglés) antes de desplegar. En resumen:
 
 - Certificados SSH de corta duración firmados solo tras la aprobación, para que un servidor comprometido no tenga una llave root permanente.
 - Elicitation de MCP como confirmación extra en clientes interactivos.
-- Mantenimiento opcional del host Proxmox (actualizar nodos en modo mantenimiento, de a uno).
 
 ## Desarrollo
 
