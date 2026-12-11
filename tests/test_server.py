@@ -101,9 +101,7 @@ async def test_guest_config_requires_approval_and_rechecks_digest(ops) -> None:
     assert len(writes) == 1
 
     async with Client(build(ops)) as client:
-        await client.call_tool(
-            "guest_configure", {"vmid": 107, "changes": {"cores": "2"}, "reason": "Increase cores"}
-        )
+        await client.call_tool("guest_configure", {"vmid": 107, "changes": {"cores": "2"}, "reason": "Increase cores"})
     action = ops.tg.asked[-1]
     current["digest"] = "changed"
     await ops.decide(action.id, True, "telegram:7")

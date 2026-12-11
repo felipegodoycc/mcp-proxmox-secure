@@ -16,7 +16,9 @@ class PVEError(Exception):
 
 
 class PVE:
-    def __init__(self, urls: list[str], read_token: str, ops_token: str, verify: str | bool | ssl.SSLContext = True) -> None:
+    def __init__(
+        self, urls: list[str], read_token: str, ops_token: str, verify: str | bool | ssl.SSLContext = True
+    ) -> None:
         # one URL per cluster node: if a node is down, use the next one
         self._urls = [f"{u.rstrip('/')}/api2/json" for u in urls]
         if isinstance(verify, str):

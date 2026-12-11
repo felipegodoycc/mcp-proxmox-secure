@@ -217,13 +217,21 @@ class Ops:
             result = await self.pve.put(f"{path}/config", **a.params["changes"], digest=a.params["digest"])
             if isinstance(result, str) and result.startswith("UPID:"):
                 status = await self.pve.wait_task(result)
-                return f"task {result}: OK" if status.get("exitstatus") == "OK" else f"FAILED: task {result}: {status.get('exitstatus')}"
+                return (
+                    f"task {result}: OK"
+                    if status.get("exitstatus") == "OK"
+                    else f"FAILED: task {result}: {status.get('exitstatus')}"
+                )
             return "Configuration accepted by Proxmox; some VM changes may require a restart."
         if a.kind == "disk_resize":
             result = await self.pve.put(f"{path}/resize", **a.params)
             if isinstance(result, str) and result.startswith("UPID:"):
                 status = await self.pve.wait_task(result)
-                return f"task {result}: OK" if status.get("exitstatus") == "OK" else f"FAILED: task {result}: {status.get('exitstatus')}"
+                return (
+                    f"task {result}: OK"
+                    if status.get("exitstatus") == "OK"
+                    else f"FAILED: task {result}: {status.get('exitstatus')}"
+                )
             return "Disk resize accepted by Proxmox; inspect the guest filesystem separately."
         if a.kind == "power":
             return await self.run_task(await self.pve.post(f"{path}/status/{a.params['action']}"))
@@ -461,8 +469,12 @@ def build(ops: Ops) -> MCPServer:
         """Request Proxmox guest configuration changes. Each key and value is shown in Telegram."""
         if not changes or len(changes) > 20:
             raise ToolError("provide between 1 and 20 configuration parameters")
-        if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", k) or k in {"digest", "skiplock"}
-               or any(ord(c) < 32 for c in v) for k, v in changes.items()):
+        if any(
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", k)
+            or k in {"digest", "skiplock"}
+            or any(ord(c) < 32 for c in v)
+            for k, v in changes.items()
+        ):
             raise ToolError("invalid configuration parameter or control character")
         rendered = json.dumps(changes, ensure_ascii=True, sort_keys=True)
         if len(rendered) > 1800:
@@ -473,9 +485,15 @@ def build(ops: Ops) -> MCPServer:
             digest = config["digest"]
         except (PVEError, KeyError) as e:
             raise ToolError(f"cannot read the current guest configuration: {e}") from e
-        return await ops.request(ctx, "guest_configure", vmid, "guest_config",
-                                 {"changes": changes, "digest": digest}, reason,
-                                 f"change guest configuration to: {rendered}")
+        return await ops.request(
+            ctx,
+            "guest_configure",
+            vmid,
+            "guest_config",
+            {"changes": changes, "digest": digest},
+            reason,
+            f"change guest configuration to: {rendered}",
+        )
 
     @mcp.tool(annotations=IMPACT)
     async def guest_resize_disk(ctx: Context, vmid: Vmid, disk: str, size: str, reason: Reason) -> str:
@@ -484,8 +502,15 @@ def build(ops: Ops) -> MCPServer:
             raise ToolError("invalid disk name")
         if not re.fullmatch(r"\+?[1-9][0-9]*(?:[KMGTP])?", size):
             raise ToolError("invalid size; use for example +10G or 20G")
-        return await ops.request(ctx, "guest_resize_disk", vmid, "disk_resize", {"disk": disk, "size": size},
-                                 reason, f"resize disk {disk} to {size}")
+        return await ops.request(
+            ctx,
+            "guest_resize_disk",
+            vmid,
+            "disk_resize",
+            {"disk": disk, "size": size},
+            reason,
+            f"resize disk {disk} to {size}",
+        )
 
     @mcp.tool(annotations=IMPACT)
     async def guest_power(ctx: Context, vmid: Vmid, action: Literal["shutdown", "reboot"], reason: Reason) -> str:

@@ -59,7 +59,7 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | --- | --- | --- |
 | 0, lectura | `cluster_status`, `list_guests`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `action_status` | No |
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
-| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback` | Telegram, con snapshot previo para comandos |
+| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk` | Telegram, con snapshot previo para comandos |
 
 A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. El mantenimiento del host Proxmox (actualizar nodos, servicios del host) queda fuera por ahora.
 
@@ -179,7 +179,7 @@ Todo lo que hace el instalador se puede hacer a mano: `pve/setup-pve-token.sh` c
 `mcp@pve` recibe dos tokens con separación de privilegios que expiran a los 180 días:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` y `SDN.Audit` en `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot` y `VM.Snapshot.Rollback` en `/vms`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) en `/vms`, usados solo en solicitudes aprobadas de `guest_configure` y `guest_resize_disk`. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts.
 
 Ninguno tiene `Sys.Modify` ni acceso a consola.
 

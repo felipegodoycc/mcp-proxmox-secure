@@ -21,7 +21,8 @@ case "$2" in
   {"vmid":104,"type":"lxc","node":"nodo1","status":"stopped","name":"ct4"},
   {"vmid":9000,"type":"qemu","node":"nodo1","status":"stopped","name":"tpl","template":1}'
   # the MCP's LXC, once created on nodo2's side of the test (to exercise SSH to another node)
-  [[ -f $STATE/ct110 ]] && echo ',{"vmid":110,"type":"lxc","node":"nodo2","status":"running","name":"mcp-proxmox-secure"}'
+  [[ -f $STATE/ct110 ]] &&
+    echo ',{"vmid":110,"type":"lxc","node":"nodo2","status":"running","name":"mcp-proxmox-secure"}'
   echo ']' ;;
 /cluster/nextid) echo 110 ;;
 /nodes/nodo1/storage) echo '[{"storage":"local","type":"dir","active":1},{"storage":"tank","type":"zfspool","active":1},
@@ -44,7 +45,7 @@ case "$script" in
 *"ip -o route get"*) [[ $VMID == 110 ]] && echo 192.0.2.70 || echo "192.0.2.$VMID" ;;
 "test -f /etc/mcp-proxmox-secure/config.toml") [[ -f $STATE/ct-config.tgz ]] ;;
 *"tar -xz -C /etc/mcp-proxmox-secure.new"*) cat >"$STATE/ct-config.tgz" ;;
-*"tar -xz -C /root/mcp-proxmox-secure-src"*) cat >/dev/null ;;
+*"tar -xz -C /root/mcp-proxmox-secure-src"*) cat >/dev/null; [[ ! -f $STATE/fail-push ]] ;;
 *ssh_host_ed25519_key.pub*) echo "ssh-ed25519 AAAAkey$VMID root@g" ;;
 *install-guest.sh*) echo "pair $VMID ${script#*install-guest.sh }" >>"$LOG"
   [[ $script == *--ops-key* ]] && echo "ops $VMID" >>"$LOG"; : ;;
@@ -52,6 +53,8 @@ esac""",
     "pct": r"""
 case $1 in
 create) echo "pct $*" >>"$LOG"; touch "$STATE/ct$2" ;;
+status) [[ $2 != 110 || -f $STATE/ct$2-running ]] && echo "status: running" || echo "status: stopped" ;;
+start) echo "pct $*" >>"$LOG"; touch "$STATE/ct$2-running" ;;
 exec) # pct exec <vmid> -- bash -c <script> | pct exec <vmid> -- tar ... (reads the LXC's config)
   if [[ $4 == bash ]]; then VMID=$2 exec guest "$6"; else cat "$STATE/ct-config.tgz"; fi ;;
 esac""",
@@ -95,6 +98,7 @@ def env(tmp_path):
         "LOG": str(tmp_path / "log"),
         "STATE": str(tmp_path),
         "TMPDIR": str(tmp_path),
+        "MCP_WORK_DIR": str(tmp_path / "pending"),
     }
 
 
@@ -177,7 +181,8 @@ def test_server_in_new_lxc_then_rerun_reads_config_from_it(env, tmp_path):
     cfg = ct_config(tmp_path)
     assert set(cfg["guests"]) == {"103"} and cfg["telegram"]["chat_id"] == -100
     assert "Bearer " in r.stdout and "http://192.0.2.70:8765/mcp" in r.stdout
-    assert not list(tmp_path.glob("mcp-proxmox-secure.*")), "work copy left on the node"
+    assert not (tmp_path / "pending").exists(), "work copy left on the node"
+    assert "pct start 110" in log
 
     # second run, LXC now on nodo2: config comes back from the LXC, guests accumulate, nothing recreated
     r = subprocess.run(
@@ -245,7 +250,10 @@ def test_add_guests_reuses_running_lxc_and_keeps_existing_guests(env, tmp_path):
     (tmp_path / "ct110").touch()
     r = subprocess.run(
         [str(REPO / "pve/install.sh"), "--add-guests", "--guests", "105", "--ops-guests", "none", "--yes"],
-        env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
     )
     assert r.returncode == 0, r.stderr
     assert set(ct_config(tmp_path)["guests"]) == {"103", "105"}
@@ -258,9 +266,21 @@ def test_add_guests_reuses_running_lxc_and_keeps_existing_guests(env, tmp_path):
 
 def test_add_guests_never_creates_an_lxc(env, tmp_path):
     r = subprocess.run(
-        [str(REPO / "pve/install.sh"), "--add-guests", "--ct", "110", "--guests", "103",
-         "--ops-guests", "none", "--yes"],
-        env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        [
+            str(REPO / "pve/install.sh"),
+            "--add-guests",
+            "--ct",
+            "110",
+            "--guests",
+            "103",
+            "--ops-guests",
+            "none",
+            "--yes",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
     )
     assert r.returncode != 0
     assert "needs an existing running LXC" in r.stderr
@@ -271,8 +291,12 @@ def test_add_guests_shows_menus_with_changes_disabled_by_default(env, tmp_path):
     import pty
 
     cfg = tmp_path / "mcp-proxmox-secure"
-    assert run(env, cfg, "--guests", "103", "--ops-guests", "none",
-               "--telegram-chat-id", "1", "--telegram-approver", "1").returncode == 0
+    assert (
+        run(
+            env, cfg, "--guests", "103", "--ops-guests", "none", "--telegram-chat-id", "1", "--telegram-approver", "1"
+        ).returncode
+        == 0
+    )
     (cfg / "secrets/telegram-bot-token").write_text("test-token\n")
     subprocess.run(["tar", "-czf", str(tmp_path / "ct-config.tgz"), "-C", str(tmp_path), cfg.name], check=True)
     (tmp_path / "ct110").touch()
@@ -286,7 +310,11 @@ def test_add_guests_shows_menus_with_changes_disabled_by_default(env, tmp_path):
     try:
         r = subprocess.run(
             [str(REPO / "pve/install.sh"), "--add-guests", "--yes"],
-            env=env, stdin=slave, capture_output=True, text=True, timeout=30,
+            env=env,
+            stdin=slave,
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
     finally:
         os.close(master)
@@ -537,3 +565,50 @@ def test_reconfigure_telegram_keeps_what_is_left_empty(env, tmp_path):
     cfg = tomllib.loads((out / "config.toml").read_text())
     assert cfg["telegram"]["chat_id"] == -200 and cfg["telegram"]["approver_ids"] == [42]
     assert (out / "secrets/telegram-bot-token").read_text() == "old\n"
+
+
+def test_failed_lxc_run_is_resumed_without_new_tokens(env, tmp_path):
+    lxc = [
+        str(REPO / "pve/install.sh"),
+        "--server",
+        "lxc",
+        "--ct",
+        "110",
+        "--yes",
+        "--ha",
+        "no",
+        "--replicate-to",
+        "none",
+        "--ct-ip",
+        "192.0.2.70/24",
+        "--ct-gw",
+        "192.0.2.1",
+        "--guests",
+        "103",
+        "--ops-guests",
+        "none",
+        "--telegram-chat-id",
+        "1",
+        "--telegram-approver",
+        "1",
+    ]
+    (tmp_path / "fail-push").touch()
+    r = subprocess.run(lxc, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and "kept in" in r.stderr
+    key = (tmp_path / "pending/mcp-proxmox-secure/ssh/mcp-read").read_text()
+
+    (tmp_path / "fail-push").unlink()
+    r = subprocess.run(lxc, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stderr
+    assert "resuming" in r.stdout
+    log = Path(env["LOG"]).read_text()
+    assert log.count("token add") == 2 and log.count("pct create") == 1
+    assert not (tmp_path / "pending").exists()
+    assert ct_config(tmp_path)["guests"] == {"103": {"host": "192.0.2.103"}}
+    pushed = subprocess.run(
+        ["tar", "-xzO", "-f", str(tmp_path / "ct-config.tgz"), "mcp-proxmox-secure/ssh/mcp-read"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert pushed == key  # same key: guests paired in the failed run keep working
