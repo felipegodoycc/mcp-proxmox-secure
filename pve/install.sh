@@ -117,9 +117,11 @@ case $server in
 node) out=/etc/mcp-proxmox-secure ;;
 none) out=${out:-/root/mcp-proxmox-secure-config} ;;
 lxc)
-	# the configuration lives in the LXC; this is only a work copy, removed at the end
-	work=$(mktemp -d "${TMPDIR:-/root}/mcp-proxmox-secure.XXXXXX")
-	trap 'rm -rf "$work"' EXIT
+	# The configuration lives in the LXC; this is a work copy. It is removed only once the LXC has it,
+	# so a run that fails halfway keeps its new keys and token secrets for the next run to resume.
+	work=${MCP_WORK_DIR:-/root/mcp-proxmox-secure-pending}
+	install -d -m 0700 "$work"
+	trap '[[ $? -eq 0 ]] && rm -rf "$work" || echo "(files of this run kept in $work for the next run)" >&2' EXIT
 	out=$work/mcp-proxmox-secure
 	;;
 *) die "--server must be lxc, node or none" ;;
@@ -170,6 +172,18 @@ put_file() {
 	in_guest "$vmid" "echo '$(base64 -w0 "$src")' | base64 -d > '$dst' && chmod 0755 '$dst'"
 }
 
+# Start the server's LXC if needed and wait for its network; stop here, before any change, if it cannot.
+start_ct() {
+	local node=${g_node[$ct]}
+	if ! on_node "$node" pct status "$ct" | grep -q running; then
+		say "starting LXC $ct"
+		on_node "$node" pct start "$ct" || die "LXC $ct does not start: see the error above (journalctl -u pve-container@$ct)"
+	fi
+	g_status[$ct]=running
+	for _ in $(seq 30); do in_guest "$ct" "ip -o route get 1.1.1.1 >/dev/null 2>&1" 2>/dev/null && return 0; sleep 2; done
+	die "LXC $ct is running but has no network: check its IP, gateway and bridge (pct config $ct)"
+}
+
 # ---- where the server runs ----
 new_ct=0
 if [[ $server == lxc ]]; then
@@ -180,7 +194,8 @@ if [[ $server == lxc ]]; then
 	fi
 	valid ct '^[0-9]+$' "a VMID" "VMID of the LXC for the server"
 	if [[ -n ${g_type[$ct]:-} ]]; then
-		[[ ${g_type[$ct]} == lxc && ${g_status[$ct]} == running ]] || die "guest $ct must be a running LXC"
+		[[ ${g_type[$ct]} == lxc ]] || die "guest $ct must be an LXC"
+		start_ct
 		# its address on the route towards this node: the one the guests will see
 		mcp_ip=$(in_guest "$ct" "ip -o route get ${node_ip[$local_node]:-1.1.1.1} | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'" | tr -d '[:space:]')
 	else
@@ -325,13 +340,19 @@ if ((new_ct)); then
 	# shortcut: the template goes to the "local" storage of default installs; add an option if someone lacks it
 	pveam list local | grep -q "$tpl" || pveam download local "$tpl" >/dev/null
 	pct create "$ct" "local:vztmpl/$tpl" --hostname mcp-proxmox-secure --unprivileged 1 --features nesting=1 \
-		--cores 1 --memory 512 --swap 256 --rootfs "$ct_storage:4" --onboot 1 --start 1 \
+		--cores 1 --memory 512 --swap 256 --rootfs "$ct_storage:4" --onboot 1 \
 		--net0 "name=eth0,bridge=$ct_bridge,ip=$ct_ip,gw=$ct_gw" >/dev/null
-	g_type[$ct]=lxc g_node[$ct]=$local_node g_status[$ct]=running g_name[$ct]=mcp-proxmox-secure
-	for _ in $(seq 30); do in_guest "$ct" "ip -o addr show eth0 | grep -q 'inet '" 2>/dev/null && break; sleep 2; done
-elif [[ $server == lxc ]] && in_guest "$ct" "test -f /etc/mcp-proxmox-secure/config.toml"; then
-	say "reading the current configuration from LXC $ct"
-	on_node "${g_node[$ct]}" pct exec "$ct" -- tar -C /etc -cz mcp-proxmox-secure | tar -xz -C "$work"
+	g_type[$ct]=lxc g_node[$ct]=$local_node g_status[$ct]=stopped g_name[$ct]=mcp-proxmox-secure
+	start_ct
+fi
+if [[ $server == lxc ]]; then
+	if in_guest "$ct" "test -f /etc/mcp-proxmox-secure/config.toml"; then
+		say "reading the current configuration from LXC $ct"
+		rm -rf "$out"
+		on_node "${g_node[$ct]}" pct exec "$ct" -- tar -C /etc -cz mcp-proxmox-secure | tar -xz -C "$work"
+	elif [[ -f $out/config.toml ]]; then
+		say "resuming with the keys and tokens of the previous, unfinished run ($work)"
+	fi
 fi
 
 # ---- node side: directory, SSH identities, Proxmox tokens, CA ----
