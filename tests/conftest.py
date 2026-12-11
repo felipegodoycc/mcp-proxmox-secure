@@ -90,7 +90,7 @@ def make_ops(tmp_path: Path) -> Ops:
         listen_host="127.0.0.1", listen_port=0, tls_cert=None, tls_key=None,
         clients={"claude-code": token_digest(TOKEN)},
         audit_log=tmp_path / "audit.jsonl", state_db=tmp_path / "state.db",
-        pve_url="https://pve.invalid:8006", pve_verify=True, pve_read_token="r", pve_ops_token="o",
+        pve_urls=["https://pve.invalid:8006"], pve_verify=True, pve_read_token="r", pve_ops_token="o",
         ssh_read_key="k", ssh_ops_key="k", ssh_known_hosts="kh", ssh_timeout=5,
         telegram_bot_token="t", telegram_chat_id=42, telegram_approvers=frozenset({7}),
         approval_ttl_minutes=15, snapshot_retention_days=3,

@@ -1,4 +1,4 @@
-"""Runs pve/install.sh --server none against stubbed Proxmox commands (pvesh, pveum, pct, qm, ssh)."""
+"""Runs pve/install.sh against stubbed Proxmox commands (pvesh, pveum, pct, qm, ssh, pveam, pvesr, ha-manager)."""
 
 import os
 import shutil
@@ -19,7 +19,11 @@ case "$2" in
 /cluster/resources) echo '[{"vmid":105,"type":"qemu","node":"nodo2","status":"running","name":"vm5"},
   {"vmid":103,"type":"lxc","node":"nodo1","status":"running","name":"ct3"},
   {"vmid":104,"type":"lxc","node":"nodo1","status":"stopped","name":"ct4"},
-  {"vmid":9000,"type":"qemu","node":"nodo1","status":"stopped","name":"tpl","template":1}]' ;;
+  {"vmid":9000,"type":"qemu","node":"nodo1","status":"stopped","name":"tpl","template":1}'
+  # the MCP's LXC, once created on nodo2's side of the test (to exercise SSH to another node)
+  [[ -f $STATE/ct110 ]] && echo ',{"vmid":110,"type":"lxc","node":"nodo2","status":"running","name":"mcp"}'
+  echo ']' ;;
+/cluster/nextid) echo 110 ;;
 esac""",
     "pveum": r"""
 echo "pveum $*" >>"$LOG"
@@ -31,11 +35,20 @@ esac""",
     "guest": r"""
 script=$1; echo "guest $VMID: ${script:0:40}" >>"$LOG"
 case "$script" in
-*"ip -o route get"*) echo "192.0.2.$VMID" ;;
+*"ip -o route get"*) [[ $VMID == 110 ]] && echo 192.0.2.70 || echo "192.0.2.$VMID" ;;
+"test -f /etc/mcp-proxmox-secure/config.toml") [[ -f $STATE/ct-config.tgz ]] ;;
+*"tar -xz -C /etc/mcp-proxmox-secure.new"*) cat >"$STATE/ct-config.tgz" ;;
+*"tar -xz -C /root/mcp-proxmox-secure-src"*) cat >/dev/null ;;
 *ssh_host_ed25519_key.pub*) echo "ssh-ed25519 AAAAkey$VMID root@g" ;;
-*install-guest.sh*) [[ $script == *--ops-key* ]] && echo "ops $VMID" >>"$LOG"; : ;;
+*install-guest.sh*) echo "pair $VMID ${script#*install-guest.sh }" >>"$LOG"
+  [[ $script == *--ops-key* ]] && echo "ops $VMID" >>"$LOG"; : ;;
 esac""",
-    "pct": 'shift; VMID=$1 exec guest "$5"',  # pct exec <vmid> -- bash -c <script>
+    "pct": r"""
+case $1 in
+create) echo "pct $*" >>"$LOG"; touch "$STATE/ct$2" ;;
+exec) # pct exec <vmid> -- bash -c <script> | pct exec <vmid> -- tar ... (reads the LXC's config)
+  if [[ $4 == bash ]]; then VMID=$2 exec guest "$6"; else cat "$STATE/ct-config.tgz"; fi ;;
+esac""",
     "qm": r"""
 out=$(VMID=$3 guest "${9}")  # qm guest exec <vmid> --timeout 600 -- bash -c <script>
 perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$out"
@@ -43,6 +56,12 @@ perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$ou
     # nodo2 over the cluster SSH: run the quoted command locally
     "ssh": 'shift 4; echo "ssh $*" >>"$LOG"; eval "$*"',
     "whiptail": "exit 1",
+    "pveam": r"""echo "pveam $*" >>"$LOG"
+[[ $1 == available ]] && echo "system debian-13-standard_13.1-2_amd64.tar.zst"; :""",
+    "pvesr": r"""echo "pvesr $*" >>"$LOG"; [[ $1 == create-local-job ]] && touch "$STATE/repl"
+[[ $1 == list && -f $STATE/repl ]] && echo "110-0 nodo1"; :""",
+    "ha-manager": r"""echo "ha $*" >>"$LOG"; [[ $1 == add ]] && touch "$STATE/ha"
+[[ $1 == config && -f $STATE/ha ]] && echo "ct:110"; :""",
 }
 
 
@@ -63,6 +82,8 @@ def env(tmp_path):
         "MCP_INSTALL_TEST": "1",
         "PVE_ROOT_CA": str(ca),
         "LOG": str(tmp_path / "log"),
+        "STATE": str(tmp_path),
+        "TMPDIR": str(tmp_path),
     }
 
 
@@ -76,7 +97,7 @@ def test_pairs_lxc_and_vm(env, tmp_path):
     r = run(env, out, "--guests", "103,105", "--ops-guests", "105")
     assert r.returncode == 0, r.stderr
     cfg = tomllib.loads((out / "config.toml").read_text())
-    assert cfg["pve"]["url"] == "https://192.0.2.51:8006"
+    assert cfg["pve"]["url"] == ["https://192.0.2.51:8006", "https://192.0.2.50:8006"]
     assert cfg["guests"] == {"103": {"host": "192.0.2.103"}, "105": {"host": "192.0.2.105"}}
     assert (out / "secrets/pve-read-token").read_text() == "mcp@pve!read=secret-read\n"
     assert (out / "ssh/known_hosts").read_text().splitlines() == [
@@ -105,3 +126,84 @@ def test_rejects_bad_choices(env, tmp_path, guests, error):
     args = ["--ops-guests", "none"] + (["--guests", guests] if guests else [])
     r = run(env, tmp_path / "cfg", *args)
     assert r.returncode != 0 and error in r.stderr
+
+
+def ct_config(tmp_path):
+    """config.toml as pushed into the MCP's LXC."""
+    out = subprocess.run(
+        ["tar", "-xzO", "-f", str(tmp_path / "ct-config.tgz"), "mcp-proxmox-secure/config.toml"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return tomllib.loads(out)
+
+
+def test_server_in_new_lxc_then_rerun_reads_config_from_it(env, tmp_path):
+    lxc = [str(REPO / "pve/install.sh"), "--server", "lxc", "--ct", "110", "--yes", "--ha", "yes"]
+    new = ["--ct-ip", "192.0.2.70/24", "--ct-gw", "192.0.2.1", "--ct-storage", "local-zfs", "--ct-bridge", "vmbr0"]
+    tg = ["--telegram-chat-id", "-100", "--telegram-approver", "42"]
+    r = subprocess.run(
+        [*lxc, *new, *tg, "--replicate-to", "nodo2", "--guests", "103", "--ops-guests", "103"],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode == 0, r.stderr
+    log = Path(env["LOG"]).read_text()
+    assert "pct create 110 local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst" in log
+    assert "ip=192.0.2.70/24,gw=192.0.2.1" in log
+    assert "pair 103 --from 192.0.2.70 " in log
+    assert (
+        "mcp-proxmox-secure-src/pve/install" in log
+        and "pvesr create-local-job 110-0 nodo2" in log
+        and "ha add ct:110" in log
+    )
+    cfg = ct_config(tmp_path)
+    assert set(cfg["guests"]) == {"103"} and cfg["telegram"]["chat_id"] == -100
+    assert "Bearer " in r.stdout and "http://192.0.2.70:8765/mcp" in r.stdout
+    assert not list(tmp_path.glob("mcp-proxmox-secure.*")), "work copy left on the node"
+
+    # second run, LXC now on nodo2: config comes back from the LXC, guests accumulate, nothing recreated
+    r = subprocess.run(
+        [*lxc, "--replicate-to", "nodo1", "--guests", "105", "--ops-guests", "none"],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode == 0, r.stderr
+    log = Path(env["LOG"]).read_text()
+    assert log.count("pct create") == 1 and log.count("token add") == 2 and log.count("ha add") == 1
+    assert log.count("create-local-job") == 1
+    cfg = ct_config(tmp_path)
+    assert set(cfg["guests"]) == {"103", "105"} and cfg["telegram"]["approver_ids"] == [42]
+    assert "Bearer " not in r.stdout  # client token kept
+
+
+def test_lxc_cannot_pair_itself(env, tmp_path):
+    (tmp_path / "ct110").touch()
+    r = subprocess.run(
+        [
+            str(REPO / "pve/install.sh"),
+            "--server",
+            "lxc",
+            "--ct",
+            "110",
+            "--yes",
+            "--ha",
+            "no",
+            "--replicate-to",
+            "none",
+            "--guests",
+            "110",
+            "--ops-guests",
+            "none",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert r.returncode != 0 and "own LXC" in r.stderr

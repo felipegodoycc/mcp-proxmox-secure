@@ -5,31 +5,37 @@
 # It creates the Proxmox user and tokens and the SSH identities, lists the cluster's
 # guests so you can pick the ones to pair, installs the guest side in each of them
 # (LXC through pct, VMs through the QEMU guest agent, on whichever node they run),
-# writes the configuration and, by default, installs and starts the server on this node.
+# writes the configuration and installs and starts the server: in an LXC that HA can move
+# between nodes (recommended), on this node, or nowhere (you run it with Docker or locally).
 #
-#   ./pve/install.sh                                     # server on this node, menus for the rest
+#   ./pve/install.sh --server lxc                        # LXC: create one or reuse one, menus for the rest
+#   ./pve/install.sh --server node                       # server on this node
 #   ./pve/install.sh --server none --mcp-ip 192.0.2.70   # server elsewhere (Docker, local)
 #
-# Run it again to pair more guests: existing keys, tokens and settings are reused.
+# Run it again, from any node, to pair more guests: keys, tokens and settings are reused.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-out='' server=node mcp_ip='' guests_arg='' ops_arg='' assume_yes=0
+out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver=''
 
 usage() {
-	sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
 	cat <<'EOF'
 Options:
-  --server node|none        install and start the server on this node (default), or only write the config
-  --mcp-ip IP                address the server reaches guests from (default with --server node: this node)
+  --server lxc|node|none     where the server runs (default: ask)
+  --ct VMID                  with --server lxc: the LXC to use; created if it does not exist (default: ask)
+  --ct-ip CIDR, --ct-gw IP   new LXC: static address (e.g. 192.0.2.70/24) and gateway
+  --ct-bridge BR, --ct-storage S   new LXC: network bridge (default vmbr0) and root disk storage (default local-zfs)
+  --ha yes|no                with --server lxc: add the LXC to HA (default: ask)
+  --replicate-to NODE|none   with --server lxc: ZFS replication of the LXC to that node (default: ask)
+  --mcp-ip IP                with --server none: address the server reaches guests from
   --guests LIST              comma-separated VMIDs to pair (default: ask)
   --ops-guests LIST          VMIDs that also get the approval-only root user (default: ask; "none" for none)
   --telegram-token-file F    file holding the Telegram bot token (default: ask)
   --telegram-chat-id ID      chat where approval requests are posted (default: ask)
   --telegram-approver ID     Telegram user id allowed to approve (default: ask)
-  --out DIR                  configuration directory (default: /etc/mcp-proxmox-secure with --server node,
-                             /root/mcp-proxmox-secure-config with --server none)
+  --out DIR                  with --server none: where to write the configuration (default /root/mcp-proxmox-secure-config)
   --yes                      do not ask for confirmation
 EOF
 }
@@ -40,6 +46,13 @@ while (($#)); do
 	case $1 in
 	--server) server=$2; shift 2 ;;
 	--mcp-ip) mcp_ip=$2; shift 2 ;;
+	--ct) ct=$2; shift 2 ;;
+	--ct-ip) ct_ip=$2; shift 2 ;;
+	--ct-gw) ct_gw=$2; shift 2 ;;
+	--ct-bridge) ct_bridge=$2; shift 2 ;;
+	--ct-storage) ct_storage=$2; shift 2 ;;
+	--ha) ha=$2; shift 2 ;;
+	--replicate-to) replicate_to=$2; shift 2 ;;
 	--telegram-token-file) tg_token_file=$2; shift 2 ;;
 	--telegram-chat-id) tg_chat=$2; shift 2 ;;
 	--telegram-approver) tg_approver=$2; shift 2 ;;
@@ -54,10 +67,33 @@ done
 
 [[ $EUID -eq 0 || -n ${MCP_INSTALL_TEST:-} ]] || die "run as root on a Proxmox VE node"
 for c in pvesh pveum perl ssh-keygen base64 whiptail; do command -v "$c" >/dev/null || die "$c not found: is this a Proxmox VE node?"; done
-[[ $server == node || $server == none ]] || die "--server must be node or none"
-if [[ -z $out ]]; then
-	if [[ $server == node ]]; then out=/etc/mcp-proxmox-secure; else out=/root/mcp-proxmox-secure-config; fi
+
+ask() { # ask <prompt> <var> [default|secret]: leaves the variable alone without a terminal or on an empty reply
+	local reply
+	[[ -t 0 ]] || return 0
+	if [[ ${3:-} == secret ]]; then read -rsp "$1: " reply; echo; else read -rp "$1${3:+ [$3]}: " reply; fi
+	[[ ${3:-} == secret ]] || reply=${reply:-${3:-}}
+	[[ -z $reply ]] || printf -v "$2" '%s' "$reply"
+}
+
+if [[ -z $server ]]; then
+	[[ -t 0 ]] || die "no terminal for the menu: pass --server lxc|node|none"
+	server=$(whiptail --title "mcp-proxmox-secure" --menu "Where should the MCP server run?" 14 76 3 \
+		lxc "In an LXC that HA can move between nodes (recommended)" \
+		node "On this node (simplest; down when this node is down)" \
+		none "Elsewhere: only write the configuration" 3>&1 1>&2 2>&3) || exit 1
 fi
+case $server in
+node) out=/etc/mcp-proxmox-secure ;;
+none) out=${out:-/root/mcp-proxmox-secure-config} ;;
+lxc)
+	# the configuration lives in the LXC; this is only a work copy, removed at the end
+	work=$(mktemp -d "${TMPDIR:-/root}/mcp-proxmox-secure.XXXXXX")
+	trap 'rm -rf "$work"' EXIT
+	out=$work/mcp-proxmox-secure
+	;;
+*) die "--server must be lxc, node or none" ;;
+esac
 
 json() { perl -MJSON::PP -0777 -ne "$1"; } # json '<perl code using $d = decode_json($_)>'
 
@@ -78,8 +114,6 @@ done < <(
 			print join(" ", $_->{vmid}, $_->{type}, $_->{node}, $_->{status}, $_->{name} // "-"), "\n" }'
 )
 ((${#g_type[@]})) || die "no guests found in the cluster"
-[[ -n $mcp_ip || $server == none ]] || mcp_ip=${node_ip[$local_node]:-}
-[[ $mcp_ip =~ ^[0-9a-fA-F.:]+$ ]] || die "--mcp-ip must be the IP address the MCP server reaches the guests from"
 
 # Run a command on a node: locally, or over the cluster's root SSH.
 on_node() {
@@ -106,10 +140,39 @@ put_file() {
 	in_guest "$vmid" "echo '$(base64 -w0 "$src")' | base64 -d > '$dst' && chmod 0755 '$dst'"
 }
 
+# ---- where the server runs ----
+new_ct=0
+if [[ $server == lxc ]]; then
+	[[ -n $ct ]] || ask "VMID of the LXC for the server (an existing one, or a free VMID to create it)" ct "$(pvesh get /cluster/nextid)"
+	[[ $ct =~ ^[0-9]+$ ]] || die "--ct must be a VMID"
+	if [[ -n ${g_type[$ct]:-} ]]; then
+		[[ ${g_type[$ct]} == lxc && ${g_status[$ct]} == running ]] || die "guest $ct must be a running LXC"
+		# its address on the route towards this node: the one the guests will see
+		mcp_ip=$(in_guest "$ct" "ip -o route get ${node_ip[$local_node]:-1.1.1.1} | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'" | tr -d '[:space:]')
+	else
+		new_ct=1
+		[[ -n $ct_ip ]] || ask "Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)" ct_ip
+		[[ -n $ct_gw ]] || ask "Gateway" ct_gw
+		[[ -n $ct_bridge ]] || { ct_bridge=vmbr0; ask "Network bridge" ct_bridge vmbr0; }
+		[[ -n $ct_storage ]] || { ct_storage=local-zfs; ask "Storage for its disk (ZFS, to replicate it)" ct_storage local-zfs; }
+		[[ $ct_ip =~ ^[0-9.]+/[0-9]+$ && $ct_gw =~ ^[0-9.]+$ ]] || die "the new LXC needs --ct-ip ADDRESS/PREFIX and --ct-gw"
+		mcp_ip=${ct_ip%/*}
+	fi
+	[[ -n $ha ]] || { ha=yes; ask "Add the LXC to HA, so it restarts on another node if its node fails? (yes/no)" ha yes; }
+	if [[ -z $replicate_to ]]; then
+		replicate_to=none
+		for n in "${!node_ip[@]}"; do [[ $n == "$local_node" ]] || { replicate_to=$n; break; }; done
+		ask "Replicate the LXC's disk to node (ZFS only; none to skip)" replicate_to "$replicate_to"
+	fi
+elif [[ $server == node ]]; then
+	mcp_ip=${node_ip[$local_node]:-}
+fi
+[[ $mcp_ip =~ ^[0-9a-fA-F.:]+$ ]] || die "--mcp-ip must be the IP address the MCP server reaches the guests from"
+
 # ---- choose guests ----
 running=()
 for vmid in $(printf '%s\n' "${!g_type[@]}" | sort -n); do
-	[[ ${g_status[$vmid]} == running ]] && running+=("$vmid")
+	[[ ${g_status[$vmid]} == running && $vmid != "$ct" ]] && running+=("$vmid")
 done
 
 pick() { # pick <title> <default on|off> <vmids...> -> prints chosen VMIDs
@@ -131,6 +194,7 @@ fi
 for vmid in "${chosen[@]}"; do
 	[[ -n ${g_type[$vmid]:-} ]] || die "guest $vmid does not exist"
 	[[ ${g_status[$vmid]} == running ]] || die "guest $vmid is not running"
+	[[ $vmid != "$ct" ]] || die "guest $vmid is the MCP server's own LXC"
 done
 
 if [[ $ops_arg == none ]]; then
@@ -143,8 +207,12 @@ fi
 is_ops() { local v; for v in "${ops[@]}"; do [[ $v == "$1" ]] && return 0; done; return 1; }
 
 echo
-echo "MCP server address: $mcp_ip"
-echo "Configuration dir:  $out"
+if [[ $server == lxc ]]; then
+	echo "MCP server:         LXC $ct at $mcp_ip ($( ((new_ct)) && echo "new, on $local_node" || echo existing); HA: $ha; replication: $replicate_to)"
+else
+	echo "MCP server address: $mcp_ip"
+	echo "Configuration dir:  $out"
+fi
 for vmid in "${chosen[@]}"; do
 	printf '  %-6s %-24s %-5s on %-10s %s\n' "$vmid" "${g_name[$vmid]}" "${g_type[$vmid]}" "${g_node[$vmid]}" \
 		"$(is_ops "$vmid" && echo "read + approved changes" || echo "read only")"
@@ -152,6 +220,24 @@ done
 if ((!assume_yes)); then
 	read -rp "Continue? [y/N] " answer
 	[[ $answer == [yY]* ]] || exit 1
+fi
+
+# ---- the server's LXC ----
+if ((new_ct)); then
+	say "creating LXC $ct"
+	pveam update >/dev/null || true
+	tpl=$(pveam available --section system | awk '$2 ~ /^debian-13-standard_/ {print $2}' | sort -V | tail -1)
+	[[ -n $tpl ]] || die "no Debian 13 template found with pveam available"
+	# shortcut: the template goes to the "local" storage of default installs; add an option if someone lacks it
+	pveam list local | grep -q "$tpl" || pveam download local "$tpl" >/dev/null
+	pct create "$ct" "local:vztmpl/$tpl" --hostname mcp-proxmox-secure --unprivileged 1 --features nesting=1 \
+		--cores 1 --memory 512 --swap 256 --rootfs "$ct_storage:4" --onboot 1 --start 1 \
+		--net0 "name=eth0,bridge=$ct_bridge,ip=$ct_ip,gw=$ct_gw" >/dev/null
+	g_type[$ct]=lxc g_node[$ct]=$local_node g_status[$ct]=running g_name[$ct]=mcp-proxmox-secure
+	for _ in $(seq 30); do in_guest "$ct" "ip -o addr show eth0 | grep -q 'inet '" 2>/dev/null && break; sleep 2; done
+elif [[ $server == lxc ]] && in_guest "$ct" "test -f /etc/mcp-proxmox-secure/config.toml"; then
+	say "reading the current configuration from LXC $ct"
+	on_node "${g_node[$ct]}" pct exec "$ct" -- tar -C /etc -cz mcp-proxmox-secure | tar -xz -C "$work"
 fi
 
 # ---- node side: directory, SSH identities, Proxmox tokens, CA ----
@@ -210,104 +296,90 @@ cat "$out/guests.list" "$out/guests.list.new" 2>/dev/null | tac | sort -s -u -k1
 mv "$out/guests.list.tmp" "$out/guests.list" && rm -f "$out/guests.list.new"
 
 # ---- config.toml ----
-pve_ip=${node_ip[$local_node]:-$(hostname -I | awk '{print $1}')}
 config=$out/config.toml
 if [[ -f $config ]]; then
 	# keep everything the user edited; rewrite only the generated guest list
 	sed -i '/^# --- guests (generated by install.sh) ---$/,$d' "$config"
 else
-	sed -e "s|https://192.0.2.10:8006|https://$pve_ip:8006|" \
-		-e '/^\[guests\./,$d' "$repo/config.example.toml" >"$config"
+	# every node's API, this node first: the server moves on to the next one if a node is down
+	urls="\"https://${node_ip[$local_node]}:8006\""
+	for n in "${!node_ip[@]}"; do [[ $n == "$local_node" ]] || urls+=", \"https://${node_ip[$n]}:8006\""; done
+	sed -e "s|^url = .*|url = [$urls]|" -e '/^\[guests\./,$d' "$repo/config.example.toml" >"$config"
 fi
 {
 	echo "# --- guests (generated by install.sh) ---"
 	while read -r vmid ip; do printf '[guests.%s]\nhost = "%s"\n\n' "$vmid" "$ip"; done <"$out/guests.list"
 } >>"$config"
-# ---- server on this node ----
-ask() { # ask <prompt> <var> [secret]
-	local reply
-	[[ -t 0 ]] || return 0
-	if [[ ${3:-} == secret ]]; then read -rsp "$1: " reply; echo; else read -rp "$1: " reply; fi
-	printf -v "$2" '%s' "$reply"
-}
-configure_telegram() {
-	if [[ ! -s $out/secrets/telegram-bot-token ]]; then
-		local token=
-		if [[ -n $tg_token_file ]]; then token=$(<"$tg_token_file"); else ask "Telegram bot token (from @BotFather; input hidden)" token secret; fi
-		[[ -z $token ]] || printf '%s\n' "$token" >"$out/secrets/telegram-bot-token"
-	fi
-	if grep -q '^chat_id = 123456789' "$config"; then
-		[[ -n $tg_chat ]] || ask "Telegram chat id for approval requests" tg_chat
-		[[ ! $tg_chat =~ ^-?[0-9]+$ ]] || sed -i "s/^chat_id = 123456789.*/chat_id = $tg_chat/" "$config"
-	fi
-	if grep -q '^approver_ids = \[123456789\]' "$config"; then
-		[[ -n $tg_approver ]] || ask "Your Telegram user id (allowed to approve)" tg_approver
-		[[ ! $tg_approver =~ ^[0-9]+$ ]] || sed -i "s/^approver_ids = \[123456789\].*/approver_ids = [$tg_approver]/" "$config"
-	fi
-	[[ -s $out/secrets/telegram-bot-token ]] && ! grep -q '^chat_id = 123456789\|^approver_ids = \[123456789\]' "$config"
-}
-
-if [[ $server == none ]]; then
-	chmod -R go-rwx "$out"
-	echo
-	say "paired: ${paired[*]:-none}"
-	((${#failed[@]} == 0)) || say "failed: ${failed[*]} (see the messages above; fix and run again)"
-	cat <<EOF
-
-The configuration is in $out. Next steps for a server on another machine:
-  1. Fill in [telegram] in config.toml and put the bot token in secrets/telegram-bot-token.
-  2. Copy the directory to that machine as /etc/mcp-proxmox-secure, e.g.
-       scp -r $out root@$mcp_ip:/etc/mcp-proxmox-secure
-     and set its ownership as the README says (Docker: uid 10001; systemd: user mcp-proxmox-secure).
-  3. Create a client token there with: mcp-proxmox-secure new-client-token claude-code
-  4. Start it with Docker Compose, systemd or as a local process.
-EOF
-	exit 0
-fi
-
-say "installing the server on this node"
-id mcp-proxmox-secure &>/dev/null ||
-	useradd --system --home-dir /var/lib/mcp-proxmox-secure --shell /usr/sbin/nologin mcp-proxmox-secure
-python3 -c 'import ensurepip' 2>/dev/null || { apt-get update -qq && apt-get install -y -qq python3-venv >/dev/null; }
-[[ -x /opt/mcp-proxmox-secure/bin/python ]] || python3 -m venv /opt/mcp-proxmox-secure
-/opt/mcp-proxmox-secure/bin/pip install -q --upgrade "$repo"
-
+# ---- client token and Telegram ----
 client_token=
 if ! sed -n '/^\[clients\]/,/^\[/p' "$config" | grep -q '= "[0-9a-f]\{64\}"'; then
-	client_token=$(/opt/mcp-proxmox-secure/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')
+	client_token=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
 	digest=$(printf '%s' "$client_token" | sha256sum | cut -d' ' -f1)
 	sed -i "/^\[clients\]/a claude-code = \"$digest\"" "$config"
 fi
-telegram_ready=0
-if configure_telegram; then telegram_ready=1; fi
+if [[ ! -s $out/secrets/telegram-bot-token ]]; then
+	token=
+	if [[ -n $tg_token_file ]]; then token=$(<"$tg_token_file"); else ask "Telegram bot token (from @BotFather; input hidden)" token secret; fi
+	[[ -z $token ]] || printf '%s\n' "$token" >"$out/secrets/telegram-bot-token"
+fi
+if grep -q '^chat_id = 123456789' "$config"; then
+	[[ -n $tg_chat ]] || ask "Telegram chat id for approval requests" tg_chat
+	[[ ! $tg_chat =~ ^-?[0-9]+$ ]] || sed -i "s/^chat_id = 123456789.*/chat_id = $tg_chat/" "$config"
+fi
+if grep -q '^approver_ids = \[123456789\]' "$config"; then
+	[[ -n $tg_approver ]] || ask "Your Telegram user id (allowed to approve)" tg_approver
+	[[ ! $tg_approver =~ ^[0-9]+$ ]] || sed -i "s/^approver_ids = \[123456789\].*/approver_ids = [$tg_approver]/" "$config"
+fi
 
-[[ $out == /etc/mcp-proxmox-secure ]] || sed -i "s|/etc/mcp-proxmox-secure|$out|g" "$config"
-# root owns everything and the service group reads it; ssh wants private keys 0600 and owned by their user
-chown -R root:mcp-proxmox-secure "$out"
-find "$out" -type d -exec chmod 0750 {} +
-find "$out" -type f -exec chmod 0640 {} +
-chown mcp-proxmox-secure "$out/ssh/mcp-read" "$out/ssh/mcp-ops"
-chmod 0600 "$out/ssh/mcp-read" "$out/ssh/mcp-ops"
+# ---- install the server ----
+case $server in
+none)
+	chmod -R go-rwx "$out"
+	cat <<EOF
 
-unit=/etc/systemd/system/mcp-proxmox-secure.service
-sed "s|/etc/mcp-proxmox-secure/config.toml|$out/config.toml|" "$repo/deploy/mcp-proxmox-secure.service" >"$unit"
-systemctl daemon-reload
-systemctl enable mcp-proxmox-secure >/dev/null 2>&1
-if ((telegram_ready)); then systemctl restart mcp-proxmox-secure; fi
+The configuration is in $out. Next steps for a server on another machine:
+  1. Check [telegram] in config.toml and secrets/telegram-bot-token.
+  2. Copy the directory to that machine as /etc/mcp-proxmox-secure, e.g.
+       scp -r $out root@$mcp_ip:/etc/mcp-proxmox-secure
+     and set its ownership as the README says (Docker: uid 10001; systemd: user mcp-proxmox-secure).
+  3. Start it with Docker Compose, systemd or as a local process.
+EOF
+	;;
+node)
+	say "installing the server on this node"
+	"$repo/pve/install-server.sh" "$repo" "$out"
+	;;
+lxc)
+	say "installing the server in LXC $ct"
+	node=${g_node[$ct]}
+	# source and configuration go into the LXC through pct's stdin, then it installs itself there
+	tar -C "$repo" --exclude=.git --exclude=.venv --exclude=__pycache__ -cz . |
+		on_node "$node" pct exec "$ct" -- bash -c 'rm -rf /root/mcp-proxmox-secure-src && mkdir -p /root/mcp-proxmox-secure-src && tar -xz -C /root/mcp-proxmox-secure-src'
+	tar -C "$work" -cz mcp-proxmox-secure |
+		on_node "$node" pct exec "$ct" -- bash -c 'rm -rf /etc/mcp-proxmox-secure.new && mkdir /etc/mcp-proxmox-secure.new && tar -xz -C /etc/mcp-proxmox-secure.new && rm -rf /etc/mcp-proxmox-secure && mv /etc/mcp-proxmox-secure.new/mcp-proxmox-secure /etc/mcp-proxmox-secure && rmdir /etc/mcp-proxmox-secure.new'
+	in_guest "$ct" "/root/mcp-proxmox-secure-src/pve/install-server.sh /root/mcp-proxmox-secure-src /etc/mcp-proxmox-secure"
+	if [[ $replicate_to != none && $replicate_to != "$node" ]]; then
+		if pvesr list | grep -q "^$ct-"; then
+			say "replication of LXC $ct already configured"
+		elif pvesr create-local-job "$ct-0" "$replicate_to" --schedule '*/15'; then
+			say "replicating LXC $ct to $replicate_to every 15 minutes"
+		else
+			say "could not set up replication (is its disk on ZFS?): HA can only restart it where its disk is"
+		fi
+	fi
+	if [[ $ha == yes ]]; then
+		if ha-manager config | grep -q "^ct:$ct\$"; then
+			say "LXC $ct is already in HA"
+		else
+			ha-manager add "ct:$ct" --state started && say "LXC $ct added to HA"
+		fi
+	fi
+	;;
+esac
 
 echo
 say "paired: ${paired[*]:-none}"
 ((${#failed[@]} == 0)) || say "failed: ${failed[*]} (see the messages above; fix and run again)"
-if ((telegram_ready)); then
-	sleep 3
-	if systemctl is-active --quiet mcp-proxmox-secure; then
-		say "server running at http://$mcp_ip:8765/mcp (set tls_cert and tls_key in config.toml for HTTPS)"
-	else
-		say "the server did not start: journalctl -u mcp-proxmox-secure -n 50"
-	fi
-else
-	say "Telegram is not configured yet: edit [telegram] in $config, then: systemctl start mcp-proxmox-secure"
-fi
 if [[ -n $client_token ]]; then
 	cat <<EOF
 

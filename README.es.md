@@ -72,39 +72,47 @@ La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo 
 - Las VM necesitan el QEMU guest agent instalado y habilitado para que el instalador llegue a ellas (los LXC no necesitan nada).
 - Un bot de Telegram (de [@BotFather](https://t.me/BotFather)), el chat id donde llegan las aprobaciones y tu user id de Telegram. Para ver ambos, mándale un mensaje al bot y abre `https://api.telegram.org/bot<token>/getUpdates`.
 
-## Inicio rápido: instalar en un nodo de Proxmox (recomendado)
+## Inicio rápido: un LXC con HA (recomendado)
 
 En cualquier nodo del cluster, como root:
 
 ```bash
 git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-secure
-/root/mcp-proxmox-secure/pve/install.sh
+/root/mcp-proxmox-secure/pve/install.sh --server lxc
 ```
 
-El instalador:
+El instalador, ejecutado desde el nodo:
 
-1. crea el usuario `mcp@pve`, los dos tokens de API y las identidades SSH;
-2. lista los guests encendidos del cluster y te deja elegir cuáles parear, y cuáles de ellos pueden recibir cambios aprobados (el resto queda solo lectura);
-3. configura cada guest desde el nodo, esté en el nodo que esté: los LXC con `pct exec` y las VM con el QEMU guest agent. Lee la llave de host SSH desde dentro de cada guest, así que no hay confianza en el primer uso;
-4. escribe `/etc/mcp-proxmox-secure/config.toml` y te pide el token del bot de Telegram, el chat id y tu user id;
-5. instala el servidor en un virtualenv (`/opt/mcp-proxmox-secure`), lo ejecuta como usuario de sistema sin privilegios bajo una unidad systemd aislada y te imprime el comando para agregarlo a Claude Code.
+1. crea un LXC pequeño para el servidor (Debian 13, sin privilegios, 512 MB, IP fija), o reutiliza el que indiques con `--ct`;
+2. crea el usuario `mcp@pve`, los dos tokens de API y las identidades SSH;
+3. lista los guests encendidos del cluster y te deja elegir cuáles parear, y cuáles de ellos pueden recibir cambios aprobados (el resto queda solo lectura);
+4. configura cada guest desde el nodo, esté en el nodo que esté: los LXC con `pct exec` y las VM con el QEMU guest agent. Lee la llave de host SSH desde dentro de cada guest, así que no hay confianza en el primer uso. Cada guest solo acepta las llaves del MCP desde la IP del LXC;
+5. escribe la configuración, te pide el token del bot de Telegram, el chat id y tu user id, copia todo al LXC e instala ahí el servidor (virtualenv, usuario sin privilegios, unidad systemd aislada);
+6. si aceptas, agrega el LXC a HA y replica su disco a otro nodo con la replicación ZFS, y te imprime el comando para agregar el servidor a Claude Code.
 
-Ejecútalo de nuevo para parear más guests: se conservan las llaves, los tokens y lo que hayas editado en la configuración. También acepta flags para uso desatendido (`--guests 103,105 --ops-guests 105 --yes`); mira `--help`.
+La configuración vive en el LXC, no en los nodos. Ejecuta el instalador de nuevo, desde cualquier nodo, para parear más guests: lee la configuración desde el LXC, agrega los guests nuevos y conserva tus llaves, tokens y cambios. También acepta flags para uso desatendido (`--ct 110 --ct-ip 192.168.1.70/24 --ct-gw 192.168.1.1 --guests 103,105 --ops-guests 105 --yes`); mira `--help`.
 
-### Por qué en un nodo
+### Por qué un LXC con HA
 
-- **No hay un guest extra que mantener**, ni dependencia circular: la herramienta con la que depuras los guests no vive en uno de ellos.
-- **Un solo comando configura ambos lados.** El nodo ya llega a todos los guests (`pct`, guest agent, el SSH de root entre nodos del cluster), así que no hay que copiar nada a mano.
-- **Sigue funcionando cuando fallan los guests**, que es justo cuando lo necesitas.
+- **Sobrevive a la caída de un nodo.** Si cae el nodo del LXC, HA lo arranca en otro nodo desde la última copia replicada de su disco. El servidor conoce la API de todos los nodos y pasa al siguiente cuando uno no responde, y llega a los guests por SSH a su propia IP, así que nada en él depende de un nodo en particular.
+- **Los hipervisores quedan limpios.** Los nodos no reciben software extra ni guardan secretos del MCP. El LXC nunca tiene root sobre los nodos: el pareo, que necesita root, se hace una vez desde el nodo donde ejecutas el instalador.
+- **Un fallo en el servidor queda dentro de un contenedor.** Un LXC sin privilegios es una barrera más entre un atacante y el cluster.
 
-### Lo que cuesta (léelo)
+### Límites
 
-- **Agrega software al hipervisor.** El servidor es un proceso Python escuchando en el puerto 8765 del nodo. Corre como usuario sin privilegios y con el aislamiento de systemd, pero un fallo de ejecución remota en él más una escalada de privilegios local le daría a un atacante el nodo y, por el SSH de root del cluster, el cluster completo. En un LXC dedicado el mismo fallo queda dentro del contenedor. Mantén el puerto en tu LAN o VPN, nunca expuesto a internet.
-- **La llave ops vive en el hipervisor.** Es root en cada guest al que le permitiste cambios. Quien la lea puede usarla sin pasar por Telegram.
-- **No es de alta disponibilidad.** Si ese nodo cae, el MCP cae con él. Para moverlo, ejecuta el instalador en otro nodo (solo una instancia por bot de Telegram).
-- **Actualizaciones de Proxmox y soporte.** El único paquete de sistema que puede instalar es `python3-venv`; todo lo demás queda en `/opt/mcp-proxmox-secure`. No lo corras con Docker en el nodo: Proxmox [recomienda](https://pve.proxmox.com/pve-docs/chapter-pct.html) ejecutar contenedores de aplicación dentro de una VM.
+- **La recuperación no es instantánea.** HA primero tiene que aislar (fencing) el nodo caído y luego arrancar el LXC en otro: cuenta con unos minutos sin MCP.
+- **La replicación corre cada 15 minutos.** Una aprobación hecha después de la última copia se pierde en la conmutación; la acción queda pendiente y expira. Nunca se ejecuta dos veces.
+- **HA necesita quórum y espacio.** Un cluster de dos nodos necesita un QDevice, y el nodo que sobrevive necesita memoria libre para los guests que HA le mueve. Sin ZFS (o almacenamiento compartido), HA no puede arrancar el LXC en otro nodo.
+- **Los guests del nodo caído** también quedan abajo, salvo que estén en HA. El MCP solo podrá decirte que están detenidos.
 
-Si ese equilibrio no te convence, corre el servidor en otro lado (abajo). El instalador igual te hace la parte de Proxmox y de los guests.
+## Alternativa: en un nodo de Proxmox
+
+`install.sh --server node` instala el servidor en el propio nodo, en un virtualenv en `/opt/mcp-proxmox-secure`, con el mismo usuario sin privilegios y el aislamiento de systemd. Es la instalación más simple: sin guest extra, y sigue funcionando cuando fallan los guests. Pero:
+
+- **Agrega software al hipervisor.** Un fallo de ejecución remota en el servidor más una escalada de privilegios local le daría a un atacante el nodo y, por el SSH de root del cluster, el cluster completo. Mantén el puerto 8765 en tu LAN o VPN, nunca expuesto a internet.
+- **La llave ops vive en el hipervisor.** Es root en cada guest al que le permitiste cambios, y quien la lea puede usarla sin pasar por Telegram.
+- **No es de alta disponibilidad.** Si ese nodo cae, el MCP cae con él.
+- El único paquete de sistema que puede instalar es `python3-venv`. No lo corras con Docker en el nodo: Proxmox [recomienda](https://pve.proxmox.com/pve-docs/chapter-pct.html) ejecutar contenedores de aplicación dentro de una VM.
 
 ## Otras formas de correr el servidor
 
@@ -117,15 +125,15 @@ git clone https://github.com/felipegodoycc/mcp-proxmox-secure /root/mcp-proxmox-
 /root/mcp-proxmox-secure/pve/install.sh --server none --mcp-ip <IP de la máquina que correrá el servidor>
 ```
 
-Hace todo menos instalar el servidor y deja la configuración en `/root/mcp-proxmox-secure-config`. `--mcp-ip` importa: cada guest solo acepta las llaves del MCP desde esa dirección.
+Hace todo menos instalar el servidor (incluye las preguntas de Telegram y el token de cliente) y deja la configuración en `/root/mcp-proxmox-secure-config`. `--mcp-ip` importa: cada guest solo acepta las llaves del MCP desde esa dirección.
 
 ### Paso 2, manual: terminar la configuración
 
 En `/root/mcp-proxmox-secure-config`:
 
-1. Edita `[telegram]` en `config.toml` (`chat_id`, `approver_ids`) y escribe el token del bot, solo en una línea, en `secrets/telegram-bot-token`.
+1. Si te saltaste las preguntas de Telegram, completa `[telegram]` en `config.toml` (`chat_id`, `approver_ids`) y escribe el token del bot, solo en una línea, en `secrets/telegram-bot-token`.
 2. Copia el directorio a la máquina del servidor como `/etc/mcp-proxmox-secure` (las rutas de `config.toml` apuntan ahí): `scp -r /root/mcp-proxmox-secure-config root@<servidor>:/etc/mcp-proxmox-secure`.
-3. En la máquina del servidor, crea un token de cliente y pega la línea que imprime bajo `[clients]`: `mcp-proxmox-secure new-client-token claude-code` (con Docker: `docker compose run --rm mcp-proxmox-secure new-client-token claude-code`).
+3. El instalador te imprimió un token de cliente para Claude Code. Para más clientes, o si lo perdiste, crea uno en la máquina del servidor y pega la línea que imprime bajo `[clients]`: `mcp-proxmox-secure new-client-token claude-code` (con Docker: `docker compose run --rm mcp-proxmox-secure new-client-token claude-code`).
 
 ### Paso 3a: Docker Compose
 
@@ -152,24 +160,6 @@ uvx --from git+https://github.com/felipegodoycc/mcp-proxmox-secure mcp-proxmox-s
 ```
 
 Pon `host = "127.0.0.1"` en `[server]` si solo lo usan clientes de esa misma máquina.
-
-### Paso 3c: systemd en un LXC dedicado
-
-La opción más aislada para uso permanente:
-
-```bash
-apt install -y python3-venv openssh-client
-python3 -m venv /opt/mcp-proxmox-secure
-/opt/mcp-proxmox-secure/bin/pip install git+https://github.com/felipegodoycc/mcp-proxmox-secure
-useradd --system --home-dir /var/lib/mcp-proxmox-secure --shell /usr/sbin/nologin mcp-proxmox-secure
-chown -R root:mcp-proxmox-secure /etc/mcp-proxmox-secure
-find /etc/mcp-proxmox-secure -type d -exec chmod 0750 {} + && find /etc/mcp-proxmox-secure -type f -exec chmod 0640 {} +
-chown mcp-proxmox-secure /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
-chmod 0600 /etc/mcp-proxmox-secure/ssh/mcp-read /etc/mcp-proxmox-secure/ssh/mcp-ops
-curl -fsSLo /etc/systemd/system/mcp-proxmox-secure.service \
-  https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/deploy/mcp-proxmox-secure.service
-systemctl daemon-reload && systemctl enable --now mcp-proxmox-secure
-```
 
 ### Sin el instalador
 
