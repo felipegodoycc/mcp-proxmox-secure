@@ -24,7 +24,7 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run pytest -q
       - name: shellcheck
-        run: shellcheck guest/* pve/*.sh
+        run: shellcheck guest/* pve/*.sh pve/mcp-node-ops
 
   docker:
     runs-on: ubuntu-latest

@@ -1,0 +1,12 @@
+[Unit]
+Description=mcp-proxmox-secure: finish a node maintenance cycle after its reboot
+After=pve-cluster.service pve-ha-lrm.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mcp-node-ops _resume
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

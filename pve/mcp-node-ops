@@ -1,0 +1,139 @@
+#!/bin/bash
+# shellcheck disable=SC2016  # perl code is single-quoted on purpose
+# Node maintenance dispatcher. The MCP server's root key on the Proxmox nodes is pinned to it:
+#   command="/usr/local/sbin/mcp-node-ops",restrict,from="<server IP>" ssh-ed25519 ... mcp-node
+# so that key can do exactly this and nothing else:
+#   status                     state of the last maintenance cycle on this node, and its log
+#   start <yes|no> [SID...]    one cycle in the background: HA maintenance mode on, wait until the HA
+#                              services have left (the SIDs listed may stay, e.g. ct:100 pinned here),
+#                              apt dist-upgrade, reboot if a newer kernel was installed and the first
+#                              argument is yes, maintenance mode off.
+# It refuses to start unless the cluster is quorate, every node is online and no node is already in
+# maintenance: one node at a time, so the worst a stolen key does is take down one node.
+set -uo pipefail
+set -f # words from SSH are never globbed
+
+MODULES=${MCP_NODE_MODULES:-/lib/modules}
+STATE_DIR=${MCP_NODE_STATE_DIR:-/var/lib/mcp-node}
+MLOG=${MCP_NODE_LOG:-/var/log/mcp-node-maintenance.log}
+DRAIN_TIMEOUT=${MCP_NODE_DRAIN_TIMEOUT:-1200}
+SELF=$(readlink -f "$0")
+node=$(hostname)
+
+die() { echo "mcp-node-ops: $*" >&2; exit 2; }
+state() { mkdir -p "$STATE_DIR" && printf '%s %s %s\n' "$1" "$(date -Is)" "${*:2}" >"$STATE_DIR/state"; }
+cur_state() { cut -d' ' -f1 "$STATE_DIR/state" 2>/dev/null; }
+json() { perl -MJSON::PP -0777 -ne "$1"; }
+
+in_maintenance() { ha-manager status | grep -q "^lrm $1 (maintenance mode"; }
+reboot_needed() { # a newer kernel is installed than the one running
+	local newest
+	newest=$(find "$MODULES" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort -V | tail -1)
+	[[ -n $newest && $newest != "$(uname -r)" ]]
+}
+
+preflight() {
+	local bad
+	bad=$(pvesh get /cluster/status --output-format json | json '
+		for (@{decode_json($_)}) {
+			print "cluster not quorate\n" if $_->{type} eq "cluster" && !$_->{quorate};
+			print "node $_->{name} offline\n" if $_->{type} eq "node" && !$_->{online};
+		}') || die "cannot read the cluster status"
+	[[ -z $bad ]] || die "refusing to start: $bad"
+	! ha-manager status | grep -q '(maintenance mode' || die "refusing to start: a node is already in maintenance mode"
+	[[ $(cur_state) != running && $(cur_state) != rebooting ]] || die "refusing to start: a cycle is already $(cur_state)"
+}
+
+# HA services still on this node that should have left: not stopped/disabled and not allowed to stay
+remaining() {
+	pvesh get /cluster/ha/status/current --output-format json | ALLOW=" $* " NODE=$node json '
+		for (@{decode_json($_)}) {
+			next unless $_->{type} eq "service" && $_->{node} eq $ENV{NODE};
+			next if $_->{state} =~ /^(stopped|disabled|ignored|error)$/ || index($ENV{ALLOW}, " $_->{sid} ") >= 0;
+			print "$_->{sid} ";
+		}'
+}
+
+finish() { # finish <state> <message>: leave maintenance mode and record the outcome
+	ha-manager crm-command node-maintenance disable "$node" || echo "could not disable maintenance mode"
+	state "$1" "$2"
+	echo "$(date -Is) $1: $2"
+	exit 0
+}
+
+cycle() {
+	local reboot=$1; shift
+	exec >>"$MLOG" 2>&1
+	echo "$(date -Is) ---- maintenance of $node (reboot if needed: $reboot; may stay: ${*:-none})"
+	ha-manager crm-command node-maintenance enable "$node" || finish failed "could not enable maintenance mode"
+	local left waited=0
+	while :; do
+		if left=$(remaining "$@"); then [[ -n $left ]] || break; else left="(cannot read the HA status)"; fi
+		((waited < DRAIN_TIMEOUT)) || finish failed "HA services did not leave in ${DRAIN_TIMEOUT}s: $left"
+		sleep 10
+		((waited += 10))
+	done
+	echo "$(date -Is) HA services drained"
+	export DEBIAN_FRONTEND=noninteractive
+	if ! { apt-get update -q && apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade; }; then
+		finish failed "apt upgrade failed (see the log)"
+	fi
+	if [[ $reboot == yes ]] && reboot_needed; then
+		state rebooting "upgraded; rebooting into a new kernel"
+		echo "$(date -Is) rebooting"
+		systemctl reboot
+		exit 0
+	fi
+	finish completed "upgraded$(reboot_needed && echo '; a newer kernel is installed, reboot pending')"
+}
+
+resume() { # at boot: finish a cycle that rebooted on purpose, or one a reboot cut short
+	case $(cur_state) in
+	rebooting) ;;
+	running) exec >>"$MLOG" 2>&1; finish failed "interrupted by a reboot" ;;
+	*) exit 0 ;;
+	esac
+	exec >>"$MLOG" 2>&1
+	for _ in $(seq 60); do
+		pvesh get /cluster/status --output-format json | json 'exit !grep { $_->{type} eq "cluster" && $_->{quorate} } @{decode_json($_)}' && break
+		sleep 10
+	done
+	finish completed "upgraded and rebooted into $(uname -r)"
+}
+
+status() {
+	echo "node: $node"
+	echo "state: $(cat "$STATE_DIR/state" 2>/dev/null || echo 'never run')"
+	echo "maintenance mode: $(in_maintenance "$node" && echo on || echo off)"
+	echo "running kernel: $(uname -r)$(reboot_needed && echo ' (a newer one is installed: reboot needed)')"
+	echo "--- last log lines"
+	tail -n 40 "$MLOG" 2>/dev/null || echo "(no log yet)"
+}
+
+if [[ -n ${SSH_ORIGINAL_COMMAND+x} ]]; then
+	# shellcheck disable=SC2086 # split into words on purpose; globbing is off
+	set -- $SSH_ORIGINAL_COMMAND
+	for w in "$@"; do [[ $w =~ ^[A-Za-z0-9_.:-]{1,64}$ ]] || die "invalid word"; done
+	case ${1:-} in
+	status) status ;;
+	start)
+		[[ ${2:-} == yes || ${2:-} == no ]] || die "usage: start yes|no [SID...]"
+		for s in "${@:3}"; do [[ $s =~ ^(ct|vm):[0-9]+$ ]] || die "invalid HA service id: $s"; done
+		preflight
+		state running "starting"
+		systemd-run --quiet --unit=mcp-node-maintenance --collect "$SELF" _cycle "${@:2}" ||
+			{ state failed "could not start"; die "systemd-run failed"; }
+		echo "maintenance cycle started on $node; follow it with status"
+		;;
+	*) die "unknown verb (allowed: status, start)" ;;
+	esac
+	exit
+fi
+
+# local use only (systemd), never reachable through the SSH key
+case ${1:-} in
+_cycle) shift; cycle "$@" ;;
+_resume) resume ;;
+status) status ;;
+*) die "usage: $0 status | _cycle yes|no [SID...] | _resume" ;;
+esac

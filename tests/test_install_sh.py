@@ -335,7 +335,7 @@ def test_asks_again_for_an_ip_without_prefix(env, tmp_path):
     token = tmp_path / "tg"
     token.write_text("123:abc\n")
     master, slave = pty.openpty()
-    os.write(master, b"192.0.2.70\n192.0.2.70/24\n")
+    os.write(master, b"192.0.2.70\n192.0.2.70/24\n\n")  # last: node maintenance, default no
     r = subprocess.run(
         [
             str(REPO / "pve/install.sh"),
@@ -498,7 +498,7 @@ def test_vm_without_agent_rebooted_on_request_is_paired(env, tmp_path):
     token = tmp_path / "tg"
     token.write_text("123:abc\n")
     master, slave = pty.openpty()
-    os.write(master, b"yes\nyes\n")  # turn on the agent option, then reboot
+    os.write(master, b"yes\nyes\n\n")  # agent option, reboot, node maintenance (default no)
     r = subprocess.run(
         [
             *CMD_NONE,
@@ -612,3 +612,41 @@ def test_failed_lxc_run_is_resumed_without_new_tokens(env, tmp_path):
         check=True,
     ).stdout
     assert pushed == key  # same key: guests paired in the failed run keep working
+
+
+def test_node_maintenance_is_opt_in_and_can_be_removed(env, tmp_path):
+    root = tmp_path / "noderoot"
+    for d in ("root/.ssh", "usr/local/sbin", "etc/systemd/system", "etc/ssh"):
+        (root / d).mkdir(parents=True)
+    (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAnode root@nodo\n")
+    (root / "root/.ssh/authorized_keys").write_text("ssh-rsa AAAAother root@nodo2\n")
+    (tmp_path / "bin/systemctl").write_text('#!/bin/bash\necho "systemctl $*" >>"$LOG"\n')
+    (tmp_path / "bin/systemctl").chmod(0o755)
+    env = {**env, "MCP_NODE_ROOT": str(root)}
+    out = tmp_path / "cfg"
+    keys = root / "root/.ssh/authorized_keys"
+
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert "mcp-node" not in keys.read_text()  # off unless asked
+
+    r = run(env, out, "--guests", "none", "--node-maintenance", "yes")
+    assert r.returncode == 0, r.stderr
+    lines = keys.read_text().splitlines()
+    assert lines[0] == "ssh-rsa AAAAother root@nodo2"  # other keys untouched
+    assert len(lines) == 2  # both nodes share the file here: one line, not two
+    assert lines[1].startswith('command="/usr/local/sbin/mcp-node-ops",restrict,from="192.0.2.70" ssh-ed25519 ')
+    assert os.access(root / "usr/local/sbin/mcp-node-ops", os.X_OK)
+    assert "systemctl enable mcp-node-resume.service" in Path(env["LOG"]).read_text()
+    cfg = tomllib.loads((out / "config.toml").read_text())
+    assert cfg["nodes"] == {
+        "ssh_key": "/etc/mcp-proxmox-secure/ssh/mcp-node",
+        "hosts": {"nodo1": "192.0.2.51", "nodo2": "192.0.2.50"},
+    }
+    assert "192.0.2.50 ssh-ed25519 AAAAnode" in (out / "ssh/known_hosts").read_text()
+
+    assert run(env, out, "--guests", "none").returncode == 0  # a rerun keeps it
+    assert "nodes" in tomllib.loads((out / "config.toml").read_text())
+
+    assert run(env, out, "--guests", "none", "--node-maintenance", "no").returncode == 0
+    assert keys.read_text() == "ssh-rsa AAAAother root@nodo2\n"
+    assert "nodes" not in tomllib.loads((out / "config.toml").read_text())

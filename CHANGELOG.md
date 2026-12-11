@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Optional node maintenance (`--node-maintenance yes`, off by default): `node_upgrade` puts one node into HA maintenance mode, waits for its HA services to migrate, runs `apt-get dist-upgrade`, reboots if a newer kernel was installed and leaves maintenance mode, after approval in Telegram. `node_maintenance_status` reads its state and log. It runs through `mcp-node-ops`, the only command a new root SSH key may run on the nodes.
+
 ## 0.1.0 (2026-12-11)
 
 First release.

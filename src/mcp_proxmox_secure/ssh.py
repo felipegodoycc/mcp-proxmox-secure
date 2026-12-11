@@ -1,7 +1,8 @@
 """Runs commands on guests through the system OpenSSH client.
 
 Two identities: the read key, pinned on the guest to mcp-guest-read, and the
-ops key, pinned to mcp-guest-ops and used only for approved actions.
+ops key, pinned to mcp-guest-ops and used only for approved actions. An optional
+third, the node key, is pinned on the Proxmox nodes to mcp-node-ops.
 """
 
 from __future__ import annotations
@@ -22,7 +23,9 @@ class Result:
 
 
 class SSH:
-    def __init__(self, read_key: str, ops_key: str, known_hosts: str, timeout: int) -> None:
+    def __init__(self, read_key: str, ops_key: str, known_hosts: str, timeout: int,
+                 node_key: str | None = None) -> None:  # fmt: skip
+        self._node_key = node_key
         self._read_key = read_key
         self._ops_key = ops_key
         self._known_hosts = known_hosts
@@ -54,6 +57,15 @@ class SSH:
             if not _WORD.match(w):
                 raise ValueError(f"refusing to send {w!r} to the read dispatcher")
         return await self._run(self._argv(self._read_key, "mcp-read", host, " ".join(words)), self.timeout)
+
+    async def node(self, host: str, *words: str) -> Result:
+        """A verb of mcp-node-ops on a Proxmox node; the node's authorized_keys forces that command."""
+        if self._node_key is None:
+            raise ValueError("node maintenance is not configured ([nodes] ssh_key)")
+        for w in words:
+            if not _WORD.match(w):
+                raise ValueError(f"refusing to send {w!r} to the node dispatcher")
+        return await self._run(self._argv(self._node_key, "root", host, " ".join(words)), self.timeout)
 
     async def ops(self, host: str, command: str, timeout: int = 1800) -> Result:
         return await self._run(self._argv(self._ops_key, "mcp-ops", host, command), timeout)
