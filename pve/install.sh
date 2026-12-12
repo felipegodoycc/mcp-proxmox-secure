@@ -33,6 +33,7 @@ repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver='' reconfigure='' rotate_tokens=0
 add_guests=0 node_maint='' add_client='' homeassistant='' ha_token_file='' ha_vmid=''
+tls_domain='' tls_cf_token_file='' tls_cf_zone=''
 
 usage() {
 	sed -n '3,15p' "$repo/pve/install.sh" | sed 's/^# \{0,1\}//'
@@ -60,6 +61,12 @@ Options:
                              a long-lived access token of a dedicated user; "none" removes it. Kept on later runs
   --ha-token-file F          file holding that token (default: ask, input hidden)
   --ha-vmid VMID             the Home Assistant VM, for a snapshot before each change (default: ask; "none")
+  --tls-domain NAME|none     with --server lxc: serve HTTPS as NAME (e.g. mcp.example.com) with a Let's Encrypt
+                             certificate from a Cloudflare DNS challenge: nothing is exposed to the internet, and
+                             acme.sh in the LXC renews it. Point NAME at the LXC's IP in your local DNS. "none" goes
+                             back to plain HTTP. Kept on later runs
+  --tls-cf-token-file F      file holding a Cloudflare API token with Zone > DNS > Edit on that zone (default: ask)
+  --tls-cf-zone-id ID        the zone's id, from its Overview page in Cloudflare (default: ask)
   --rotate-tokens            replace the mcp@pve API tokens when their secrets are lost
   --out DIR                  with --server none: where to write the configuration (default /root/mcp-proxmox-secure-config)
   --yes                      do not ask for confirmation
@@ -90,6 +97,9 @@ while (($#)); do
 	--homeassistant) homeassistant=$2; shift 2 ;;
 	--ha-token-file) ha_token_file=$2; shift 2 ;;
 	--ha-vmid) ha_vmid=$2; shift 2 ;;
+	--tls-domain) tls_domain=$2; shift 2 ;;
+	--tls-cf-token-file) tls_cf_token_file=$2; shift 2 ;;
+	--tls-cf-zone-id) tls_cf_zone=$2; shift 2 ;;
 	--guests) guests_arg=$2; shift 2 ;;
 	--ops-guests) ops_arg=$2; shift 2 ;;
 	--out) out=$2; shift 2 ;;
@@ -133,6 +143,12 @@ if [[ -z $server ]]; then
 		lxc "In an LXC that HA can move between nodes (recommended)" \
 		node "On this node (simplest; down when this node is down)" \
 		none "Elsewhere: only write the configuration" 3>&1 1>&2 2>&3) || exit 1
+fi
+if [[ -n $tls_domain ]]; then
+	# shortcut: HTTPS setup only for the LXC server; for the others, set tls_cert and tls_key by hand
+	[[ $server == lxc ]] || die "--tls-domain needs --server lxc"
+	[[ $tls_domain == none || $tls_domain =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] ||
+		die "--tls-domain must be a DNS name such as mcp.example.com, or none"
 fi
 case $server in
 node) out=/etc/mcp-proxmox-secure ;;
@@ -661,6 +677,25 @@ lxc)
 			say "could not set up replication (is its disk on ZFS?): HA can only restart it where its disk is"
 		fi
 	fi
+	if [[ $tls_domain == none ]]; then
+		on_node "$node" pct exec "$ct" -- bash -c "/root/mcp-proxmox-secure-src/pve/setup-tls.sh none" </dev/null ||
+			die "could not switch the server back to HTTP"
+	elif [[ -n $tls_domain ]]; then
+		cf=''
+		if ! in_guest "$ct" "test -s /root/.acme.sh/${tls_domain}_ecc/fullchain.cer"; then
+			if [[ -n $tls_cf_token_file ]]; then cf=$(<"$tls_cf_token_file"); else
+				ask "Cloudflare API token (Zone > DNS > Edit on the zone of $tls_domain; input hidden)" cf secret
+			fi
+			[[ -n $cf ]] || die "--tls-domain needs a Cloudflare API token (--tls-cf-token-file or typed when asked)"
+			valid tls_cf_zone '^[0-9a-f]{32}$' "a Cloudflare zone id (32 hexadecimal characters)" \
+				"Cloudflare zone id of $tls_domain (its Overview page, API section)"
+		fi
+		say "HTTPS: certificate for $tls_domain (Let's Encrypt, DNS challenge through Cloudflare)"
+		# the token goes through stdin, never on a command line
+		printf '%s\n' "$cf" | on_node "$node" pct exec "$ct" -- bash -c \
+			"/root/mcp-proxmox-secure-src/pve/setup-tls.sh $tls_domain ${tls_cf_zone:--}" ||
+			die "HTTPS setup failed (see above); the server keeps running as it was"
+	fi
 	if [[ $ha == yes ]]; then
 		if ha-manager config | grep -q "^ct:$ct\$"; then
 			say "LXC $ct is already in HA"
@@ -674,17 +709,23 @@ esac
 echo
 say "paired: ${paired[*]:-none}"
 ((${#failed[@]} == 0)) || say "failed: ${failed[*]} (see the messages above; fix and run again)"
+base=http://$mcp_ip:8765/mcp
+if [[ $server == lxc ]]; then
+	served=$(in_guest "$ct" "sed -n 's/^tls_cert = .*# \\([^ ]*\\) (acme.sh)\$/\\1/p' /etc/mcp-proxmox-secure/config.toml" | tr -d '[:space:]')
+	[[ -z $served ]] || base=https://$served:8765/mcp
+fi
+say "server URL: $base"
 if [[ -n $client_token ]]; then
 	cat <<EOF
 
 Client token for $client_name (shown once, not stored):
   $client_token
 Claude Code:
-  claude mcp add --transport http proxmox http://$mcp_ip:8765/mcp --header "Authorization: Bearer $client_token" -s user
+  claude mcp add --transport http proxmox $base --header "Authorization: Bearer $client_token" -s user
 Codex (~/.codex/config.toml; put the token in the PROXMOX_MCP_TOKEN environment variable):
   [mcp_servers.proxmox]
-  url = "http://$mcp_ip:8765/mcp"
+  url = "$base"
   bearer_token_env_var = "PROXMOX_MCP_TOKEN"
-Any other client: send the header "Authorization: Bearer <token>" to http://$mcp_ip:8765/mcp
+Any other client: send the header "Authorization: Bearer <token>" to $base
 EOF
 fi
