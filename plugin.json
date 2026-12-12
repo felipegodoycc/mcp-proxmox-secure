@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mcp-proxmox-secure",
+  "version": "0.1.0",
+  "description": "Skills for operating Proxmox VE guests and Home Assistant OS through mcp-proxmox-secure with a fixed workflow: assess, read logs, debug, propose, apply, verify. Connect the MCP server separately.",
+  "author": { "name": "felipegodoycc", "url": "https://github.com/felipegodoycc" },
+  "homepage": "https://github.com/felipegodoycc/mcp-proxmox-secure",
+  "repository": "https://github.com/felipegodoycc/mcp-proxmox-secure",
+  "license": "MIT",
+  "keywords": ["proxmox", "homelab", "home-assistant", "mcp", "telegram", "approval"]
+}
