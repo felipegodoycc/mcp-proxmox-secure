@@ -46,6 +46,8 @@ case "$script" in
 "test -f /etc/mcp-proxmox-secure/config.toml") [[ -f $STATE/ct-config.tgz ]] ;;
 *"tar -xz -C /etc/mcp-proxmox-secure.new"*) cat >"$STATE/ct-config.tgz" ;;
 *"tar -xz -C /root/mcp-proxmox-secure-src"*) cat >/dev/null; [[ ! -f $STATE/fail-push ]] ;;
+*setup-tls.sh*) echo "tls ${script#*setup-tls.sh } $(cat)" >>"$LOG" ;;
+*_ecc/fullchain.cer*) [[ -f $STATE/cert ]] ;;
 *ssh_host_ed25519_key.pub*) echo "ssh-ed25519 AAAAkey$VMID root@g" ;;
 *install-guest.sh*) echo "pair $VMID ${script#*install-guest.sh }" >>"$LOG"
   [[ $script == *--ops-key* ]] && echo "ops $VMID" >>"$LOG"; : ;;
@@ -716,3 +718,45 @@ def test_homeassistant_is_opt_in_kept_and_removable(env, tmp_path):
     assert run(env, out, "--guests", "none", "--homeassistant", "none").returncode == 0
     assert "homeassistant" not in tomllib.loads((out / "config.toml").read_text())
     assert not (out / "secrets/homeassistant-token").exists()
+
+
+def test_tls_domain_gets_a_certificate_in_the_lxc_with_the_token_on_stdin(env, tmp_path):
+    lxc = [
+        str(REPO / "pve/install.sh"),
+        "--server",
+        "lxc",
+        "--ct",
+        "110",
+        "--yes",
+        "--ha",
+        "no",
+        "--replicate-to",
+        "none",
+    ]
+    new = ["--ct-ip", "192.0.2.70/24", "--ct-gw", "192.0.2.1", "--ct-storage", "tank", "--ct-bridge", "vmbr0"]
+    tg = ["--telegram-chat-id", "-100", "--telegram-approver", "42", "--guests", "none"]
+    token = tmp_path / "cf"
+    token.write_text("cf-secret\n")
+    zone = "0123456789abcdef0123456789abcdef"
+    tls = ["--tls-domain", "mcp.example.com", "--tls-cf-token-file", str(token), "--tls-cf-zone-id", zone]
+
+    def go(*args):
+        return subprocess.run([*lxc, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+    assert go(*new, *tg, "--tls-domain", "not a name").returncode != 0
+    r = go(*new, *tg, *tls)
+    assert r.returncode == 0, r.stderr
+    log = Path(env["LOG"]).read_text()
+    assert f"tls mcp.example.com {zone} cf-secret" in log
+    assert "cf-secret" not in log.replace(f"tls mcp.example.com {zone} cf-secret", "")  # only via stdin
+    (tmp_path / "cert").touch()  # issued: a later run needs no token
+    r = go("--guests", "none", "--tls-domain", "mcp.example.com")
+    assert r.returncode == 0, r.stderr
+    assert "tls mcp.example.com - \n" in Path(env["LOG"]).read_text() + "\n"
+    assert go("--guests", "none", "--tls-domain", "none").returncode == 0
+    assert "tls none" in Path(env["LOG"]).read_text()
+
+
+def test_tls_domain_needs_the_lxc_server(env, tmp_path):
+    r = run(env, tmp_path / "cfg", "--guests", "none", "--tls-domain", "mcp.example.com")
+    assert r.returncode != 0 and "--server lxc" in r.stderr

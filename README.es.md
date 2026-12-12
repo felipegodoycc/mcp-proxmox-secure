@@ -258,7 +258,7 @@ url = "http://<servidor-mcp>:8765/mcp"
 bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 ```
 
-Usa `https://` una vez que configures `tls_cert` y `tls_key`. Cualquier cliente que hable Streamable HTTP y pueda enviar un token bearer funciona igual.
+Usa `https://` una vez activado HTTPS (ver [HTTPS sin exponer el servidor](#https-sin-exponer-el-servidor)). Cualquier cliente que hable Streamable HTTP y pueda enviar un token bearer funciona igual.
 
 ### Plugin con skills (Claude Code, Codex)
 
@@ -303,6 +303,19 @@ quitan sus botones, para que una solicitud ya decidida no se pueda volver a apre
 como respuesta a él. Una solicitud vencida conserva sus botones hasta que alguien aprieta uno, y eso
 solo la marca como vencida. Todo lo que viene del modelo, de un guest o de un comando se
 escapa, así que no puede agregar formato ni enlaces.
+
+## HTTPS sin exponer el servidor
+
+Algunos clientes solo aceptan HTTPS (NanoClaw, por ejemplo, rechaza HTTP plano a todo lo que no sea localhost), y un certificado autofirmado rompe la verificación TLS en todos los clientes. El instalador puede obtener un certificado real de Let's Encrypt mientras el servidor sigue solo en tu LAN, con un desafío DNS: Let's Encrypt solo lee un registro TXT temporal en el DNS público, nunca se conecta al servidor, y no se abre ningún puerto ni túnel.
+
+Necesitas un dominio en Cloudflare, un token de API con **Zone → DNS → Edit** solo sobre esa zona (la plantilla "Editar zona DNS"; sin caducidad, o acme.sh no podrá renovar) y el id de la zona (su página Overview, sección API). Luego:
+
+1. Apunta un nombre al LXC en tu DNS **local** (Pi-hole, router), por ejemplo `mcp.example.com → 192.0.2.70`. No necesita registro público; un registro público "DNS only" hacia la IP privada también funciona, pero publica esa dirección.
+2. Ejecuta el instalador de nuevo con `--tls-domain mcp.example.com`. Pide el token (oculto) y el id de zona, o los toma de `--tls-cf-token-file` y `--tls-cf-zone-id`.
+
+Dentro del LXC, [acme.sh](https://github.com/acmesh-official/acme.sh) (una versión fijada) emite el certificado, lo instala en `/etc/mcp-proxmox-secure-tls/`, configura `tls_cert` y `tls_key`, y lo renueva desde cron, reiniciando el servidor cada vez. El instalador comprueba que `https://<nombre>:8765/mcp` responda. HTTP plano deja de funcionar: cambia la URL de cada cliente a `https://<nombre>:8765/mcp`. `--tls-domain none` vuelve a HTTP.
+
+El token queda en el LXC (`/root/.acme.sh/account.conf`) para las renovaciones: quien tenga root ahí podría editar registros DNS de esa zona. El nombre aparece en los registros públicos de Certificate Transparency, como todo certificado público; eso revela el nombre, no da acceso.
 
 ## Exposición
 
