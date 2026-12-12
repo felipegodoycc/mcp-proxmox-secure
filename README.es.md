@@ -264,7 +264,7 @@ Usa `https://` una vez activado HTTPS (ver [HTTPS sin exponer el servidor](#http
 
 El repositorio también es un plugin. Trae skills que le dan al agente una forma fija de trabajar en vez de improvisar: `operating-workflow` (evaluar, investigar, proponer, aplicar, verificar, informar), `assess-request`, `read-logs`, `debug-service`, `propose-change`, `apply-change`, `verify-change`, y las de dominio `update-guest`, `homeassistant-maintenance` y `cluster-health`. Están en [`skills/`](skills/) (en inglés).
 
-Claude Code: el plugin además conecta el servidor; al instalarlo pide su URL (con `/mcp`) y tu token, que queda en el llavero del sistema. Si agregaste el servidor a mano con `claude mcp add`, quítalo antes (`claude mcp remove proxmox -s user`) para que no quede dos veces.
+Claude Code: el plugin además conecta el servidor; al instalarlo pide su URL (con `/mcp`) y tu token, que queda en el llavero del sistema. Si no aparece el diálogo (instalado desde la terminal, o una extensión de VS Code antigua), ejecuta `/plugin configure mcp-proxmox-secure@mcp-proxmox-secure` en una sesión. Si agregaste el servidor a mano con `claude mcp add`, quítalo antes (`claude mcp remove proxmox -s user`) para que no quede dos veces.
 
 ```text
 /plugin marketplace add felipegodoycc/mcp-proxmox-secure
