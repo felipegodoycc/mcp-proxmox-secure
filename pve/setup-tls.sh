@@ -12,6 +12,7 @@ config=/etc/mcp-proxmox-secure/config.toml dir=/etc/mcp-proxmox-secure-tls
 acme=/root/.acme.sh/acme.sh
 ACME_VERSION=3.1.8 # pinned: a moving branch would run whatever it holds today as root
 say() { echo "==> $*"; }
+export LC_ALL=C.UTF-8 # the LXC template has no other locale: apt and perl warn otherwise
 
 # drop tls_cert/tls_key from [server], commented or not
 sed -i '/^#\{0,1\} *tls_\(cert\|key\) = /d' "$config"
@@ -35,7 +36,7 @@ if [[ ! -s /root/.acme.sh/${domain}_ecc/fullchain.cer ]]; then
 	read -r CF_Token || true
 	[[ -n ${CF_Token:-} && $zone != - ]] || { echo "a Cloudflare API token and zone id are needed for the first certificate" >&2; exit 2; }
 	export CF_Token CF_Zone_ID=$zone
-	"$acme" --issue --server letsencrypt --dns dns_cf -d "$domain" --keylength ec-256
+	"$acme" --issue --server letsencrypt --dns dns_cf -d "$domain" --keylength ec-384
 fi
 
 install -d -m 0750 -o root -g mcp-proxmox-secure "$dir"
