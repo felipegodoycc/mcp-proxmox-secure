@@ -1,0 +1,43 @@
+{
+  "name": "mcp-proxmox-secure",
+  "displayName": "Proxmox (secure)",
+  "version": "0.1.0",
+  "description": "Operate Proxmox VE guests and Home Assistant OS through mcp-proxmox-secure: reads run freely, changes only after approval in Telegram. Includes skills for a fixed workflow: assess, read logs, debug, propose, apply, verify.",
+  "author": {
+    "name": "felipegodoycc",
+    "url": "https://github.com/felipegodoycc"
+  },
+  "homepage": "https://github.com/felipegodoycc/mcp-proxmox-secure",
+  "repository": "https://github.com/felipegodoycc/mcp-proxmox-secure",
+  "license": "MIT",
+  "keywords": [
+    "proxmox",
+    "homelab",
+    "home-assistant",
+    "mcp",
+    "telegram",
+    "approval"
+  ],
+  "userConfig": {
+    "server_url": {
+      "type": "string",
+      "title": "Server URL",
+      "description": "Address of your mcp-proxmox-secure server, including /mcp, e.g. http://192.0.2.30:8765/mcp"
+    },
+    "token": {
+      "type": "string",
+      "title": "Client token",
+      "description": "Bearer token for this client (install.sh --add-client NAME prints one)",
+      "sensitive": true
+    }
+  },
+  "mcpServers": {
+    "proxmox": {
+      "type": "http",
+      "url": "${user_config.server_url}",
+      "headers": {
+        "Authorization": "Bearer ${user_config.token}"
+      }
+    }
+  }
+}

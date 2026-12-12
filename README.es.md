@@ -315,6 +315,19 @@ bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 
 Usa `https://` una vez que configures `tls_cert` y `tls_key`. Cualquier cliente que hable Streamable HTTP y pueda enviar un token bearer funciona igual.
 
+### Plugin con skills (Claude Code, Codex)
+
+El repositorio también es un plugin. Trae skills que le dan al agente una forma fija de trabajar en vez de improvisar: `operating-workflow` (evaluar, investigar, proponer, aplicar, verificar, informar), `assess-request`, `read-logs`, `debug-service`, `propose-change`, `apply-change`, `verify-change`, y las de dominio `update-guest`, `homeassistant-maintenance` y `cluster-health`. Están en [`skills/`](skills/) (en inglés).
+
+Claude Code: el plugin además conecta el servidor; al instalarlo pide su URL (con `/mcp`) y tu token, que queda en el llavero del sistema. Si agregaste el servidor a mano con `claude mcp add`, quítalo antes (`claude mcp remove proxmox -s user`) para que no quede dos veces.
+
+```text
+/plugin marketplace add felipegodoycc/mcp-proxmox-secure
+/plugin install mcp-proxmox-secure@mcp-proxmox-secure
+```
+
+Codex y otros clientes que leen [Agent Plugins](https://agent-plugins.org) (`plugin.json` en la raíz) reciben solo las skills; conecta el servidor como arriba. Codex: `codex plugin marketplace add felipegodoycc/mcp-proxmox-secure`.
+
 ### n8n
 
 n8n tiene dos nodos MCP, y aquí se comportan distinto

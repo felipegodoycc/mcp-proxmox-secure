@@ -1,0 +1,12 @@
+{
+  "name": "mcp-proxmox-secure",
+  "interface": { "displayName": "mcp-proxmox-secure" },
+  "plugins": [
+    {
+      "name": "mcp-proxmox-secure",
+      "source": { "source": "url", "url": "https://github.com/felipegodoycc/mcp-proxmox-secure.git" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

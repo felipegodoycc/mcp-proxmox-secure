@@ -1,0 +1,13 @@
+{
+  "name": "mcp-proxmox-secure",
+  "description": "mcp-proxmox-secure: MCP server connection and workflow skills for operating Proxmox VE and Home Assistant OS with Telegram approvals.",
+  "owner": {
+    "name": "felipegodoycc"
+  },
+  "plugins": [
+    {
+      "name": "mcp-proxmox-secure",
+      "source": "./"
+    }
+  ]
+}
