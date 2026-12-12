@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Docs: the LXC with HA is the official installation; the node, Docker Compose, local process and manual setups moved to `docs/other-install-methods.md` (and `.es.md`).
 - Plugin: the repository is a Claude Code plugin and marketplace (`.claude-plugin/`, asks for the server URL and token, token kept in the keychain) and an Agent Plugins package (`plugin.json`) for Codex and others. It ships ten workflow skills in `skills/` so agents follow assess, investigate, propose, apply, verify, report instead of improvising.
 - Docs: README (English and Spanish) opens with a diagram of the read and change paths (`docs/img/flow.svg`, `docs/img/flow.es.svg`), replacing the Mermaid chart.
 - Docs: the Home Assistant user must be an administrator (logs and Supervisor actions return 401 otherwise).
