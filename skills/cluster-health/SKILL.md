@@ -1,0 +1,27 @@
+---
+name: cluster-health
+description: Check the health of the Proxmox cluster itself through mcp-proxmox-secure (quorum, nodes, HA, replication, storage, recent task failures, node updates) and plan node maintenance one node at a time.
+---
+
+# Cluster health
+
+Read-only unless the user asks for maintenance. Report findings ranked by impact.
+
+## Checklist
+
+1. `cluster_status`: quorum, nodes online. Lost quorum or a node offline comes first.
+2. `list_guests`: guests stopped that should run, guests on an unexpected node after a failover.
+3. `replication_status`: failed jobs, last sync time, error text. A job failing with "No common base snapshot" usually means the guest was recreated while the job survived; check `storage_content` on the target node for an old volume before proposing to recreate the job (`replication_create`) or to run it (`replication_run`).
+4. `storage_content` on each storage that matters: unexpected volumes, orphaned disks of destroyed guests. Report; deleting is not something these tools do.
+5. `recent_tasks` with errors: failed backups, migrations, starts. `task_log` for the details.
+6. `node_updates` per node: pending updates on the hypervisors.
+7. `node_journal` when a node shows problems.
+
+## Node maintenance
+
+Only when the server has node maintenance installed (`node_upgrade`, `node_maintenance_status`).
+
+1. One node at a time. Never start a second node while the first is in maintenance or needs a reboot.
+2. Before: the other nodes are online, quorum holds, and the remaining nodes have room (memory) for the HA guests that will move. `node_upgrade` warns about memory; read that warning to the user.
+3. `node_upgrade` with `explanation` and `reason`. Then `node_maintenance_status` until it finishes. It reports whether a reboot is needed.
+4. After: `cluster_status`, `replication_status` and `list_guests` again before the next node.
