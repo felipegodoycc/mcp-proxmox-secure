@@ -6,7 +6,7 @@ Levels:
   2 impact   - restart services or containers, upgrade packages, run a command,
                shut down, reboot or roll back a guest. These only queue the
                action; it runs after a person approves it in Telegram, and
-               SSH actions take a snapshot first.
+               SSH actions take a snapshot first. mcp_update reinstalls and restarts this server.
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
   ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
@@ -23,8 +23,10 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
 import shlex
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -39,13 +41,16 @@ from pydantic import Field
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from . import approvals
+from . import __version__, approvals
 from .approvals import Action, Store, Telegram
 from .config import Config
 from .ha import HA, HAError
 from .pve import PVE, PVEError
 from .redact import redact
 from .ssh import SSH
+
+UPDATE_DIR = Path("/var/lib/mcp-proxmox-secure")
+UPDATER = Path("/usr/local/sbin/mcp-proxmox-secure-update")
 
 log = logging.getLogger(__name__)
 
@@ -326,6 +331,16 @@ class Ops:
         )
 
     async def execute(self, a: Action) -> str:
+        if a.kind == "mcp_update":
+            ref = a.params["ref"]
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=UPDATE_DIR, delete=False) as tmp:
+                try:
+                    tmp.write(ref + "\n")
+                    tmp.close()
+                    os.replace(tmp.name, UPDATE_DIR / "update-request")
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)  # noqa: ASYNC240
+            return f"update to {ref} requested; the server restarts within a few minutes; check mcp_version"
         if a.kind == "node_upgrade":
             # only starts the cycle: it runs on the node, and may move this server's own LXC away
             p = a.params
@@ -336,6 +351,18 @@ class Ops:
             self._watchers.add(task)
             task.add_done_callback(self._watchers.discard)
             return out
+        if a.kind == "cluster_ha_rule":
+            p = a.params
+            data = {k: p[k] for k in ("type", "resources", "nodes", "strict")}
+            if p["digest"] is not None:
+                rules = await self.pve.get("/cluster/ha/rules")
+                current = next((r for r in rules if r.get("rule") == p["rule"]), None)
+                if not current or current.get("digest") != p["digest"]:
+                    return "FAILED: rule changed after approval was requested; submit a new request"
+                await self.pve.put(f"/cluster/ha/rules/{p['rule']}", **data, digest=p["digest"])
+            else:
+                await self.pve.post("/cluster/ha/rules", rule=p["rule"], **data)
+            return "HA rule accepted; the HA manager applies it within ~10 s and may migrate running guests."
         if a.kind == "replication_create":
             await self.pve.post("/cluster/replication", type="local", **a.params)
             return f"replication job {a.params['id']} created; it first runs at its schedule (or use replication_run)"
@@ -460,6 +487,45 @@ def build(ops: Ops) -> MCPServer:
     # ---- level 0: cluster (Proxmox API, read token) ----
 
     @mcp.tool(annotations=READ)
+    async def mcp_version() -> str:
+        """Return the running version and the last self-update result."""
+        result = UPDATE_DIR / "update-result"
+        return json.dumps(
+            {
+                "version": __version__,
+                "updater_installed": UPDATER.exists(),  # noqa: ASYNC240
+                "update_result": result.read_text(encoding="utf-8") if result.exists() else None,
+            }
+        )
+
+    @mcp.tool(annotations=IMPACT)
+    async def mcp_update(
+        ctx: Context,
+        ref: Annotated[str, Field(pattern=r"^(v[0-9]+\.[0-9]+\.[0-9]+|main)$")],
+        explanation: Explanation,
+        reason: Reason,
+    ) -> str:
+        """Request an approved update of this MCP server to a release tag or main."""
+        if not re.fullmatch(r"(?:v[0-9]+\.[0-9]+\.[0-9]+|main)", ref):
+            raise ToolError("invalid update ref")
+        if not UPDATER.exists():  # noqa: ASYNC240
+            raise ToolError("the self-updater is not installed on this server")
+        return await ops.request(
+            ctx,
+            "mcp_update",
+            0,
+            "mcp_update",
+            {"ref": ref},
+            reason,
+            "update this MCP server",
+            target="this MCP server (mcp-proxmox-secure)",
+            code=f"{__version__} -> {ref}",
+            explanation=explanation,
+            fixed="Downloads that release from GitHub, reinstalls and restarts this MCP server; "
+            "in-flight requests are cut. Does not change Proxmox roles; re-run pve/install.sh for that.",
+        )
+
+    @mcp.tool(annotations=READ)
     async def cluster_status(ctx: Context) -> str:
         """Cluster membership, quorum (nodes and QDevice votes) and the HA manager's view of every resource."""
         status = await api(ctx, "cluster_status", pve.get("/cluster/status"))
@@ -480,6 +546,11 @@ def build(ops: Ops) -> MCPServer:
         for n in await api(ctx, "replication_status", pve.get("/nodes")):
             out[n["node"]] = await api(ctx, "replication_status", pve.get(f"/nodes/{n['node']}/replication"))
         return dump(out)
+
+    @mcp.tool(annotations=READ)
+    async def cluster_ha_rules(ctx: Context) -> str:
+        """List Proxmox HA rules."""
+        return dump(await api(ctx, "cluster_ha_rules", pve.get("/cluster/ha/rules")))
 
     @mcp.tool(annotations=READ)
     async def storage_content(ctx: Context, node: Node, storage: Storage, vmid: Vmid | None = None) -> str:
@@ -743,6 +814,68 @@ def build(ops: Ops) -> MCPServer:
             f"resize disk {disk} to {size}",
             explanation=explanation,
         )
+
+    @mcp.tool(annotations=IMPACT)
+    async def cluster_ha_rule_set(
+        ctx: Context,
+        rule: str,
+        resources: list[str],
+        nodes: list[str],
+        explanation: Explanation,
+        reason: Reason,
+        strict: bool = False,
+    ) -> str:
+        """Request a node-affinity rule change; needs human approval.
+
+        HA may migrate running guests within ~10 s. A running VM moved by HA is live-migrated;
+        if it must not live-migrate, shut it down first with guest_power and start it after with guest_start.
+        """
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,63}", rule):
+            raise ToolError("invalid rule name")
+        if not 1 <= len(resources) <= 50 or any(not re.fullmatch(r"(?:vm|ct):[0-9]{3,9}", r) for r in resources):
+            raise ToolError("provide 1 to 50 valid HA resource IDs")
+        if not 1 <= len(nodes) <= 10 or any(
+            not re.fullmatch(r"[A-Za-z0-9-]{1,63}(?::[0-9]{1,4})?", n) or (":" in n and int(n.split(":")[1]) > 1000)
+            for n in nodes
+        ):
+            raise ToolError("provide 1 to 10 valid nodes with optional priority 0 to 1000")
+        try:
+            cluster = await pve.get("/cluster/status")
+            ha_resources = await pve.get("/cluster/ha/resources")
+            rules = await pve.get("/cluster/ha/rules")
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        members = {n.get("name") for n in cluster if n.get("type") == "node"}
+        for node in nodes:
+            if node.split(":")[0] not in members:
+                raise ToolError(f"{node} is not a node of this cluster")
+        for sid in resources:
+            if sid not in {r.get("sid") for r in ha_resources}:
+                raise ToolError(f"{sid} is not an HA resource")
+        current = next((r for r in rules if r.get("rule") == rule), None)
+        if current and current.get("type") != "node-affinity":
+            raise ToolError(f"rule {rule} is not a node-affinity rule")
+        for other in rules:
+            if other.get("type") == "node-affinity" and other.get("rule") != rule:
+                for sid in resources:
+                    if sid in other.get("resources", "").split(","):
+                        raise ToolError(f"{sid} belongs to rule {other['rule']}; remove it from that rule first")
+        if current and not current.get("digest"):
+            raise ToolError("cannot update rule without its digest")
+        params = {
+            "rule": rule,
+            "type": "node-affinity",
+            "resources": ",".join(resources),
+            "nodes": ",".join(nodes),
+            "strict": int(strict),
+            "digest": current["digest"] if current else None,
+        }
+        before = {k: current.get(k) for k in ("resources", "nodes", "strict")} if current else "new rule"
+        after = {k: params[k] for k in ("resources", "nodes", "strict")}
+        code = json.dumps({"before": before, "after": after}, indent=1)
+        return await ops.request(ctx, "cluster_ha_rule_set", 0, "cluster_ha_rule", params, reason,
+                                 f"set HA rule {rule}", target=f"HA rule {rule}", code=code,
+                                 explanation=explanation)  # fmt: skip
 
     @mcp.tool(annotations=IMPACT)
     async def replication_create(

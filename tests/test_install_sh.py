@@ -678,6 +678,9 @@ def test_every_run_updates_the_roles(env, tmp_path):
     assert run(env, out, "--guests", "none").returncode == 0
     roles = [line for line in Path(env["LOG"]).read_text().splitlines() if "role add MCPOps" in line]
     assert len(roles) == 2 and all("VM.Replicate" in line for line in roles)
+    log = Path(env["LOG"]).read_text()
+    assert log.count("role add MCPHARules -privs Sys.Console") == 2
+    assert log.count("acl modify / -token mcp@pve!ops -role MCPHARules -propagate 0") == 2
 
 
 def test_add_client_creates_one_more_named_token(env, tmp_path):

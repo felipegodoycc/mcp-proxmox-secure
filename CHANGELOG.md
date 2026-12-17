@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add Telegram-approved MCP server updates and version/status reporting. Existing installations need one manual installer re-run.
+
+- Add `cluster_ha_rules` and approval-gated `cluster_ha_rule_set` for Proxmox VE 9 node-affinity rules. Re-run the installer to apply the new role.
+
 - HTTPS without exposing the server: installer `--tls-domain NAME` gets a Let's Encrypt certificate in the LXC with acme.sh (pinned 3.1.8, ECDSA P-384) through a Cloudflare DNS challenge (`--tls-cf-token-file`, `--tls-cf-zone-id`; token on stdin, never on a command line), sets `tls_cert`/`tls_key`, renews from cron and checks that the server answers over HTTPS. Client URLs printed by the installer use `https://NAME:8765/mcp` once it is on. `--tls-domain none` goes back to HTTP.
 - Docs: the LXC with HA is the official installation; the node, Docker Compose, local process and manual setups moved to `docs/other-install-methods.md` (and `.es.md`).
 - Plugin: the repository is a Claude Code plugin and marketplace (`.claude-plugin/`, asks for the server URL and token, token kept in the keychain) and an Agent Plugins package (`plugin.json`) for Codex and others. It ships ten workflow skills in `skills/` so agents follow assess, investigate, propose, apply, verify, report instead of improvising.

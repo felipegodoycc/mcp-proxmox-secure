@@ -5,19 +5,22 @@
 # to $OUT_DIR/secrets/ instead.
 #
 #   read token: everything the read tools need. No Sys.Modify, no console.
-#   ops token:  guests only: power, snapshots, configuration and replication jobs (approved actions,
-#               start, snapshot). Run it again to update the roles; existing tokens are kept.
+#   ops token: guest operations and HA rules (Sys.Console on / without propagation);
+#               run again to update roles and ACLs; existing tokens are kept.
 set -euo pipefail
 expire_days=${EXPIRE_DAYS:-180}
 expire=$(($(date +%s) + expire_days * 86400))
 
 role() { pveum role add "$1" -privs "$2" 2>/dev/null || pveum role modify "$1" -privs "$2"; }
 role MCPRead "Sys.Audit,Sys.Syslog,VM.Audit,VM.GuestAgent.Audit,Datastore.Audit,Pool.Audit,SDN.Audit"
+role MCPHARules "Sys.Console"
 role MCPOps "VM.PowerMgmt,VM.Snapshot,VM.Snapshot.Rollback,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.Config.HWType,VM.Config.CDROM,VM.Config.Cloudinit,VM.Replicate"
 
 pveum user add mcp@pve --comment "mcp-proxmox-secure (API tokens only, no password)" 2>/dev/null || true
 pveum acl modify / -user mcp@pve -role MCPRead
 pveum acl modify /vms -user mcp@pve -role MCPRead,MCPOps
+# the ops token is privilege-separated: Sys.Console must be on the user too for cluster_ha_rule_set
+pveum acl modify / -user mcp@pve -role MCPHARules -propagate 0
 
 for t in read ops; do
 	if pveum user token list mcp@pve --output-format json | grep -q "\"tokenid\":\"$t\""; then
@@ -36,6 +39,7 @@ for t in read ops; do
 done
 pveum acl modify / -token 'mcp@pve!read' -role MCPRead
 pveum acl modify /vms -token 'mcp@pve!ops' -role MCPOps
+pveum acl modify / -token 'mcp@pve!ops' -role MCPHARules -propagate 0
 # storage_content: Proxmox lists guest disks only with Datastore.Audit on the storage and VM.Config.Disk on the guest
 pveum acl modify /storage -token 'mcp@pve!ops' -role MCPRead
 echo "Token file format: mcp@pve!read=<secret> (one line)"

@@ -1,0 +1,35 @@
+#!/bin/bash
+set -euo pipefail
+REPO=https://github.com/felipegodoycc/mcp-proxmox-secure
+state=/var/lib/mcp-proxmox-secure
+request=$state/update-request
+ref=
+IFS= read -r ref < "$request" || true
+rm -f -- "$request"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+log=$work/output
+result() {
+    local status=$1 tmp
+    tmp=$(mktemp "$state/.update-result.XXXXXX")
+    { printf '%s %s %s\n' "$(date -Is)" "$ref" "$status"; tail -n 20 "$log"; } > "$tmp"
+    chown mcp-proxmox-secure:mcp-proxmox-secure "$tmp"
+    chmod 0640 "$tmp"
+    mv -fT -- "$tmp" "$state/update-result"
+}
+: > "$log"
+if [[ ! $ref =~ ^(v[0-9]+\.[0-9]+\.[0-9]+|main)$ ]]; then
+    ref=invalid
+    echo 'Invalid update ref' > "$log"
+    result FAILED
+    exit 1
+fi
+if [[ $ref == main ]]; then archive=refs/heads/main; else archive=refs/tags/$ref; fi
+if curl -fsSL "$REPO/archive/$archive.tar.gz" -o "$work/source.tar.gz" > "$log" 2>&1 &&
+    mkdir "$work/source" && tar -xzf "$work/source.tar.gz" -C "$work/source" --strip-components=1 >> "$log" 2>&1 &&
+    "$work/source/pve/install-server.sh" "$work/source" /etc/mcp-proxmox-secure >> "$log" 2>&1; then
+    result OK
+else
+    result FAILED
+    exit 1
+fi

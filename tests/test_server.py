@@ -357,3 +357,115 @@ async def test_fixed_text_and_model_explanation_shown_and_explanation_required(o
     assert "<b>What it does</b>\nStops and starts the service" in summary
     assert "<b>Explanation</b> <i>(written by the model, unverified)</i>\nwhat it does" in summary
     assert res.is_error and len(ops.tg.asked) == 1
+
+
+@pytest.mark.anyio
+async def test_ha_rules_validation_and_execution(ops) -> None:
+    rules = [
+        {
+            "rule": "affinity",
+            "type": "node-affinity",
+            "resources": "vm:101",
+            "nodes": "node1:1",
+            "strict": 0,
+            "digest": "original",
+        }
+    ]
+    data = {
+        "/cluster/status": [{"type": "node", "name": "node1"}],
+        "/cluster/ha/resources": [{"sid": "vm:101"}, {"sid": "ct:105"}],
+        "/cluster/ha/rules": rules,
+    }
+    writes = []
+
+    async def get(path, **kwargs):
+        return data[path]
+
+    async def put(path, **kwargs):
+        writes.append((path, kwargs))
+
+    ops.pve.get, ops.pve.put = get, put
+    args = {
+        "rule": "affinity",
+        "resources": ["vm:101"],
+        "nodes": ["node1:20"],
+        "explanation": "Change affinity",
+        "reason": "restore HA",
+    }
+    async with Client(build(ops)) as c:
+        assert not (await c.call_tool("cluster_ha_rules", {})).is_error
+        for changes in (
+            {"nodes": ["missing"]},
+            {"resources": ["vm:999"]},
+            {"nodes": ["node1:1001"]},
+            {"resources": []},
+        ):
+            assert (await c.call_tool("cluster_ha_rule_set", {**args, **changes})).is_error
+        rules[0]["type"] = "resource-affinity"
+        assert (await c.call_tool("cluster_ha_rule_set", args)).is_error
+        rules[0]["type"] = "node-affinity"
+        conflict = await c.call_tool("cluster_ha_rule_set", {**args, "rule": "another"})
+        assert conflict.is_error and "affinity" in conflict.content[0].text
+        assert not (await c.call_tool("cluster_ha_rule_set", args)).is_error
+        action = ops.tg.asked[-1]
+        assert action.params["digest"] == "original" and "before" in action.summary and "after" in action.summary
+        await ops.decide(action.id, True, "telegram:7")
+        assert writes == [
+            (
+                "/cluster/ha/rules/affinity",
+                {
+                    "type": "node-affinity",
+                    "resources": "vm:101",
+                    "nodes": "node1:20",
+                    "strict": 0,
+                    "digest": "original",
+                },
+            )
+        ]
+        assert not (await c.call_tool("cluster_ha_rule_set", args)).is_error
+        action = ops.tg.asked[-1]
+        rules[0]["digest"] = "changed"
+        await ops.decide(action.id, True, "telegram:7")
+        assert len(writes) == 1 and ops.store.get(action.id).status == approvals.FAILED
+        assert not (
+            await c.call_tool(
+                "cluster_ha_rule_set", {**args, "rule": "newrule", "resources": ["ct:105"], "strict": True}
+            )
+        ).is_error
+        await ops.decide(ops.tg.asked[-1].id, True, "telegram:7")
+        assert ops.pve.posts[-1] == (
+            "/cluster/ha/rules",
+            {"rule": "newrule", "type": "node-affinity", "resources": "ct:105", "nodes": "node1:20", "strict": 1},
+        )
+
+
+@pytest.mark.anyio
+async def test_mcp_update_approval_and_version(ops, tmp_path, monkeypatch) -> None:
+    from mcp_proxmox_secure import __version__, server
+
+    updater = tmp_path / "updater"
+    monkeypatch.setattr(server, "UPDATER", updater)
+    monkeypatch.setattr(server, "UPDATE_DIR", tmp_path)
+    args = {"ref": "v1.2.3", "explanation": "Update the server", "reason": "Apply release"}
+    async with Client(build(ops)) as client:
+        version = await client.call_tool("mcp_version", {})
+        assert json.loads(version.content[0].text) == {
+            "version": __version__,
+            "updater_installed": False,
+            "update_result": None,
+        }
+        assert (await client.call_tool("mcp_update", args)).is_error
+        updater.touch()
+        for ref in ("v1.2.3\n", "v1.2", "main;id", "../main"):
+            assert (await client.call_tool("mcp_update", {**args, "ref": ref})).is_error
+        assert not (await client.call_tool("mcp_update", args)).is_error
+        action = ops.tg.asked[-1]
+        assert f"{__version__} -&gt; v1.2.3" in action.summary
+        assert not (tmp_path / "update-request").exists()
+        await ops.decide(action.id, True, "telegram:7")
+        assert (tmp_path / "update-request").read_text(encoding="utf-8") == "v1.2.3\n"
+        assert ops.store.get(action.id).status == approvals.DONE
+        (tmp_path / "update-result").write_text("OK\n", encoding="utf-8")
+        version = await client.call_tool("mcp_version", {})
+        assert json.loads(version.content[0].text)["update_result"] == "OK\n"
+        assert json.loads(version.content[0].text)["updater_installed"] is True
