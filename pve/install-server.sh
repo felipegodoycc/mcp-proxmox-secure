@@ -14,6 +14,7 @@ id mcp-proxmox-secure &>/dev/null ||
 pkgs=()
 python3 -c 'import ensurepip' 2>/dev/null || pkgs+=(python3-venv)
 command -v ssh >/dev/null || pkgs+=(openssh-client)
+command -v curl >/dev/null || pkgs+=(curl)
 if ((${#pkgs[@]})); then
 	apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}" >/dev/null
 fi
@@ -31,7 +32,10 @@ done
 
 sed "s|/etc/mcp-proxmox-secure/config.toml|$config|" "$src/deploy/mcp-proxmox-secure.service" \
 	>/etc/systemd/system/mcp-proxmox-secure.service
+install -o root -g root -m 0755 "$src/deploy/mcp-proxmox-secure-update" /usr/local/sbin/mcp-proxmox-secure-update
+install -o root -g root -m 0644 "$src/deploy/mcp-proxmox-secure-update.path" "$src/deploy/mcp-proxmox-secure-update.service" /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable --now mcp-proxmox-secure-update.path
 systemctl enable mcp-proxmox-secure >/dev/null 2>&1
 
 if [[ ! -s $out/secrets/telegram-bot-token ]] || grep -q '^chat_id = 123456789\|^approver_ids = \[123456789\]' "$config"; then

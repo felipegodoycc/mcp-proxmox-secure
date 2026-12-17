@@ -437,3 +437,35 @@ async def test_ha_rules_validation_and_execution(ops) -> None:
             "/cluster/ha/rules",
             {"rule": "newrule", "type": "node-affinity", "resources": "ct:105", "nodes": "node1:20", "strict": 1},
         )
+
+
+@pytest.mark.anyio
+async def test_mcp_update_approval_and_version(ops, tmp_path, monkeypatch) -> None:
+    from mcp_proxmox_secure import __version__, server
+
+    updater = tmp_path / "updater"
+    monkeypatch.setattr(server, "UPDATER", updater)
+    monkeypatch.setattr(server, "UPDATE_DIR", tmp_path)
+    args = {"ref": "v1.2.3", "explanation": "Update the server", "reason": "Apply release"}
+    async with Client(build(ops)) as client:
+        version = await client.call_tool("mcp_version", {})
+        assert json.loads(version.content[0].text) == {
+            "version": __version__,
+            "updater_installed": False,
+            "update_result": None,
+        }
+        assert (await client.call_tool("mcp_update", args)).is_error
+        updater.touch()
+        for ref in ("v1.2.3\n", "v1.2", "main;id", "../main"):
+            assert (await client.call_tool("mcp_update", {**args, "ref": ref})).is_error
+        assert not (await client.call_tool("mcp_update", args)).is_error
+        action = ops.tg.asked[-1]
+        assert f"{__version__} -&gt; v1.2.3" in action.summary
+        assert not (tmp_path / "update-request").exists()
+        await ops.decide(action.id, True, "telegram:7")
+        assert (tmp_path / "update-request").read_text(encoding="utf-8") == "v1.2.3\n"
+        assert ops.store.get(action.id).status == approvals.DONE
+        (tmp_path / "update-result").write_text("OK\n", encoding="utf-8")
+        version = await client.call_tool("mcp_version", {})
+        assert json.loads(version.content[0].text)["update_result"] == "OK\n"
+        assert json.loads(version.content[0].text)["updater_installed"] is True

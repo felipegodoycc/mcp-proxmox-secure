@@ -1,0 +1,8 @@
+[Unit]
+Description=Update the MCP server
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/mcp-proxmox-secure-update
+TimeoutStartSec=15min

@@ -49,9 +49,9 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 
 | Level | Tools | Approval |
 | --- | --- | --- |
-| 0, read | `cluster_status`, `list_guests`, `cluster_ha_rules`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `action_status` | None |
+| 0, read | `mcp_version`, `cluster_status`, `list_guests`, `cluster_ha_rules`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `action_status` | None |
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
-| 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set` | Telegram, snapshot first for commands |
+| 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, snapshot first for commands |
 | 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
 | Home Assistant OS (optional) | `ha_status`, `ha_updates`, `ha_log` (read); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram for changes, snapshot of the VM first; see [Home Assistant OS](#home-assistant-os-optional) |
 
@@ -65,6 +65,10 @@ VM changes take effect after restart. Neither operation automatically takes a sn
 There is deliberately no tool to delete guests, disks or storage, or to change firewall rules, permissions or cluster networking. Node upgrades are optional and off by default; other host services are out of scope.
 
 Output from read tools goes through best-effort secret masking (passwords, tokens, keys, credentials in URLs). Reading a configuration file with credentials needs `guest_run_command`, so it needs your approval.
+
+## Updating
+
+Existing installs need one manual installer re-run to install the updater. After Telegram approval, `mcp_update` downloads a release tag (`vX.Y.Z`) or `main` from the fixed GitHub repository, reinstalls and restarts this server; check `mcp_version` for the result. Proxmox role changes still require re-running `pve/install.sh`.
 
 ## Requirements
 

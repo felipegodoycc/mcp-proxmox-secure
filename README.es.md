@@ -49,15 +49,19 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 
 | Nivel | Herramientas | Aprobación |
 | --- | --- | --- |
-| 0, lectura | `cluster_status`, `list_guests`, `cluster_ha_rules`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `action_status` | No |
+| 0, lectura | `mcp_version`, `cluster_status`, `list_guests`, `cluster_ha_rules`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `action_status` | No |
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
-| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set` | Telegram, con snapshot previo para comandos |
+| 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
 | Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
 
 A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; otros servicios del host quedan fuera.
 
 La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo (contraseñas, tokens, llaves, credenciales en URLs). Leer un archivo de configuración con credenciales requiere `guest_run_command`, o sea, tu aprobación.
+
+## Actualizaci?n
+
+Las instalaciones existentes necesitan volver a ejecutar el instalador manualmente una vez para instalar el actualizador. Tras la aprobaci?n en Telegram, `mcp_update` descarga una etiqueta de versi?n (`vX.Y.Z`) o `main` del repositorio fijo de GitHub, reinstala y reinicia este servidor; consulta el resultado con `mcp_version`. Los cambios de roles de Proxmox a?n requieren volver a ejecutar `pve/install.sh`.
 
 ## Requisitos
 

@@ -6,7 +6,7 @@ Levels:
   2 impact   - restart services or containers, upgrade packages, run a command,
                shut down, reboot or roll back a guest. These only queue the
                action; it runs after a person approves it in Telegram, and
-               SSH actions take a snapshot first.
+               SSH actions take a snapshot first. mcp_update reinstalls and restarts this server.
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
   ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
@@ -23,8 +23,10 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
 import shlex
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -39,13 +41,16 @@ from pydantic import Field
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from . import approvals
+from . import __version__, approvals
 from .approvals import Action, Store, Telegram
 from .config import Config
 from .ha import HA, HAError
 from .pve import PVE, PVEError
 from .redact import redact
 from .ssh import SSH
+
+UPDATE_DIR = Path("/var/lib/mcp-proxmox-secure")
+UPDATER = Path("/usr/local/sbin/mcp-proxmox-secure-update")
 
 log = logging.getLogger(__name__)
 
@@ -326,6 +331,16 @@ class Ops:
         )
 
     async def execute(self, a: Action) -> str:
+        if a.kind == "mcp_update":
+            ref = a.params["ref"]
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=UPDATE_DIR, delete=False) as tmp:
+                try:
+                    tmp.write(ref + "\n")
+                    tmp.close()
+                    os.replace(tmp.name, UPDATE_DIR / "update-request")
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)  # noqa: ASYNC240
+            return f"update to {ref} requested; the server restarts within a few minutes; check mcp_version"
         if a.kind == "node_upgrade":
             # only starts the cycle: it runs on the node, and may move this server's own LXC away
             p = a.params
@@ -470,6 +485,45 @@ def build(ops: Ops) -> MCPServer:
         return data
 
     # ---- level 0: cluster (Proxmox API, read token) ----
+
+    @mcp.tool(annotations=READ)
+    async def mcp_version() -> str:
+        """Return the running version and the last self-update result."""
+        result = UPDATE_DIR / "update-result"
+        return json.dumps(
+            {
+                "version": __version__,
+                "updater_installed": UPDATER.exists(),  # noqa: ASYNC240
+                "update_result": result.read_text(encoding="utf-8") if result.exists() else None,
+            }
+        )
+
+    @mcp.tool(annotations=IMPACT)
+    async def mcp_update(
+        ctx: Context,
+        ref: Annotated[str, Field(pattern=r"^(v[0-9]+\.[0-9]+\.[0-9]+|main)$")],
+        explanation: Explanation,
+        reason: Reason,
+    ) -> str:
+        """Request an approved update of this MCP server to a release tag or main."""
+        if not re.fullmatch(r"(?:v[0-9]+\.[0-9]+\.[0-9]+|main)", ref):
+            raise ToolError("invalid update ref")
+        if not UPDATER.exists():  # noqa: ASYNC240
+            raise ToolError("the self-updater is not installed on this server")
+        return await ops.request(
+            ctx,
+            "mcp_update",
+            0,
+            "mcp_update",
+            {"ref": ref},
+            reason,
+            "update this MCP server",
+            target="this MCP server (mcp-proxmox-secure)",
+            code=f"{__version__} -> {ref}",
+            explanation=explanation,
+            fixed="Downloads that release from GitHub, reinstalls and restarts this MCP server; "
+            "in-flight requests are cut. Does not change Proxmox roles; re-run pve/install.sh for that.",
+        )
 
     @mcp.tool(annotations=READ)
     async def cluster_status(ctx: Context) -> str:
