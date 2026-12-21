@@ -53,13 +53,14 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
 | 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
+| 3, cluster completo | `cluster_shutdown`, `cluster_ha_restore` | Telegram; ver [Apagado planificado del cluster](#apagado-planificado-del-cluster) |
 | Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
 
-A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; otros servicios del host quedan fuera.
+A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; apagar todos los nodos solo existe para un apagado planificado del cluster completo; otros servicios del host quedan fuera.
 
 La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo (contraseñas, tokens, llaves, credenciales en URLs). Leer un archivo de configuración con credenciales requiere `guest_run_command`, o sea, tu aprobación.
 
-## Actualizaci?n
+## Actualización
 
 Las instalaciones existentes necesitan volver a ejecutar el instalador manualmente una vez para instalar el actualizador. Tras la aprobaci?n en Telegram, `mcp_update` descarga una etiqueta de versi?n (`vX.Y.Z`) o `main` del repositorio fijo de GitHub, reinstala y reinicia este servidor; consulta el resultado con `mcp_version`. Los cambios de roles de Proxmox a?n requieren volver a ejecutar `pve/install.sh`.
 
@@ -122,9 +123,9 @@ Si un LXC con HA no calza con tu instalación, puedes instalar el servidor en un
 `mcp@pve` recibe dos tokens con separación de privilegios que expiran a los 180 días:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` y `SDN.Audit` en `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) y `VM.Replicate` en `/vms`, usados solo en solicitudes aprobadas de `guest_configure`, `guest_resize_disk`, `replication_create` y `replication_run`, más `Datastore.Audit` (solo lectura) en `/storage` para `storage_content`: Proxmox solo lista los discos de un guest a un token que además tiene `VM.Config.Disk` sobre él, así que esa lectura pasa por este token. Cada ejecución del instalador pone estos roles al día. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts. El token ops también tiene `Sys.Console` en `/` sin propagación, solo para `cluster_ha_rule_set`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` y los privilegios `VM.Config.*` (CPU, memoria, disco, red, opciones, tipo de hardware, CD-ROM, cloud-init) y `VM.Replicate` en `/vms`, usados solo en solicitudes aprobadas de `guest_configure`, `guest_resize_disk`, `replication_create` y `replication_run`, más `Datastore.Audit` (solo lectura) en `/storage` para `storage_content`: Proxmox solo lista los discos de un guest a un token que además tiene `VM.Config.Disk` sobre él, así que esa lectura pasa por este token. Cada ejecución del instalador pone estos roles al día. Proxmox sigue reservando a `root@pam` los bind mounts del host, las claves LXC crudas, `args` y los hook scripts. El token ops también tiene `Sys.Console` en `/` sin propagación, solo para `cluster_ha_rule_set` y los estados HA de `cluster_shutdown` y `cluster_ha_restore`, y `Sys.PowerMgmt` en `/nodes` (rol `MCPPower`), solo para `cluster_shutdown`.
 
-Ninguno tiene `Sys.Modify` ni acceso a consola.
+Ninguno tiene `Sys.Modify`. `Sys.Console` no se propaga desde `/`, así que no alcanza la shell de un nodo (`/nodes/<nodo>`).
 
 ## Jobs de replicación
 
@@ -178,6 +179,46 @@ Cómo: una cuarta llave SSH, `mcp-node`, va al `authorized_keys` de root en cada
 quien tome el servidor puede, sin Telegram, actualizar y reiniciar un nodo a la vez. Déjalo apagado si
 eso no es aceptable. Ejecuta el instalador de nuevo con `--node-maintenance no` para quitar la llave de
 los nodos.
+
+## Apagado planificado del cluster
+
+Para trabajar en la alimentación del cluster (cambiar una zapatilla, un UPS), `cluster_shutdown`
+apaga todos los nodos en orden, con una sola aprobación en Telegram:
+
+1. Guarda el estado de cada recurso HA en `ha-before-shutdown.json`, junto a `state.db`.
+2. Pone en `stopped` cada recurso HA encendido y espera, hasta 15 minutos, a que el gestor HA
+   los reporte todos detenidos. Nada migra: en un cluster que mezcla nodos Intel y AMD una
+   migración en vivo puede botar una VM. Si alguno no se detiene a tiempo, los nodos siguen
+   arriba y la acción falla; `cluster_ha_restore` deshace la detención.
+3. Pone el LXC de este servidor en `ignored`, para que HA lo deje corriendo lo suficiente para
+   mandar los apagados. Lo encuentra por su nombre, que el instalador fija igual al hostname
+   `mcp-proxmox-secure`. El LXC necesita `onboot=1` (el instalador lo pone); sin eso la
+   solicitud se rechaza, porque el servidor tiene que volver solo.
+4. Pide apagarse a cada nodo en línea, su propio nodo al final. Los guests fuera de HA se
+   apagan con su nodo y vuelven a arrancar si tienen `onboot=1`.
+
+Enciende los nodos a mano. Cuando el cluster tenga quórum (2 de 3 nodos), llama
+`cluster_ha_restore`: tras la aprobación devuelve cada recurso HA a su estado guardado
+(incluido el LXC de este servidor) y borra el archivo. Los guests arrancan donde los pongan sus
+reglas de afinidad; un guest detenido se mueve en frío, nunca en vivo. Mientras no restaures,
+los guests HA siguen detenidos. Un segundo `cluster_shutdown` se rechaza mientras haya estados
+guardados.
+
+**Riesgo.** Es la única herramienta que actúa sobre los hosts de Proxmox por la API, y rompe a
+propósito la regla de "solo guests". El token ops gana `Sys.PowerMgmt` en `/nodes`: quien
+tenga ese token, sin pasar por Telegram, podría apagar o reiniciar todos los nodos, y cambiar
+estados HA con `Sys.Console` en `/`. La aprobación la impone este servidor, no Proxmox. Protege
+el archivo del token como una contraseña de root. Para quitar la capacidad:
+
+```
+pveum acl delete /nodes -token 'mcp@pve!ops' -role MCPPower
+pveum acl delete /nodes -user mcp@pve -role MCPPower
+```
+
+(volver a ejecutar el instalador la otorga de nuevo). Si no encuentra el LXC del servidor (otro
+método de instalación, otro nombre), el mensaje de aprobación lo dice: en ese caso el servidor
+podría detenerse antes de apagar los nodos, y terminas a mano con `shutdown -h now` en cada
+nodo y después `ha-manager set <sid> --state started`. Los estados guardados están en el JSON.
 
 ## Home Assistant OS (opcional)
 

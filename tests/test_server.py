@@ -469,3 +469,90 @@ async def test_mcp_update_approval_and_version(ops, tmp_path, monkeypatch) -> No
         version = await client.call_tool("mcp_version", {})
         assert json.loads(version.content[0].text)["update_result"] == "OK\n"
         assert json.loads(version.content[0].text)["updater_installed"] is True
+
+
+@pytest.mark.anyio
+async def test_cluster_shutdown_stops_ha_then_nodes_and_restore_puts_states_back(ops) -> None:
+    ops.hostname, ops.ha_stop_poll_s = "mcp-proxmox-secure", 0
+    ha = {"vm:101": "started", "ct:108": "started", "ct:100": "stopped"}
+    running = {"vm:101"}  # stops after one poll
+    data = {
+        "/cluster/status": [
+            {"type": "cluster", "quorate": 1},
+            {"type": "node", "name": "node1", "online": 1},
+            {"type": "node", "name": "node2", "online": 1},
+        ],
+        "/cluster/resources": [
+            {"vmid": 101, "name": "haos", "type": "qemu", "node": "node2", "status": "running"},
+            {"vmid": 108, "name": "mcp-proxmox-secure", "type": "lxc", "node": "node1", "status": "running"},
+            {"vmid": 109, "name": "other", "type": "lxc", "node": "node2", "status": "running"},
+        ],
+        "/nodes/node1/lxc/108/config": {"onboot": 1},
+    }
+    puts = []
+
+    async def get(path, **kwargs):
+        if path == "/cluster/ha/resources":
+            return [{"sid": s, "state": v} for s, v in ha.items()]
+        if path == "/cluster/ha/status/current":
+            status = [{"type": "service", "sid": s, "state": "started" if s in running else "stopped"} for s in ha]
+            running.clear()
+            return status
+        return data[path]
+
+    async def put(path, **kwargs):
+        puts.append((path, kwargs))
+        ha[path.rsplit("/", 1)[1]] = kwargs["state"]
+
+    ops.pve.get, ops.pve.put = get, put
+    args = {"explanation": "Apaga todo el cluster", "reason": "cambiar la zapatilla"}
+    async with Client(build(ops)) as c:
+        assert not (await c.call_tool("cluster_shutdown", args)).is_error
+        summary = ops.tg.asked[-1].summary
+        assert "vm:101" in summary and "109 other" in summary and "ignored" in summary
+        assert puts == [] and ops.pve.posts == []  # nothing before approval
+        assert (await c.call_tool("cluster_ha_restore", args)).is_error  # nothing saved yet
+
+        await ops.decide(ops.tg.asked[-1].id, True, "telegram:7")
+        assert ops.store.get(ops.tg.asked[-1].id).status == approvals.DONE
+        assert puts == [
+            ("/cluster/ha/resources/vm:101", {"state": "stopped"}),
+            ("/cluster/ha/resources/ct:108", {"state": "ignored"}),
+        ]
+        assert ops.pve.posts == [  # this server's node last
+            ("/nodes/node2/status", {"command": "shutdown"}),
+            ("/nodes/node1/status", {"command": "shutdown"}),
+        ]
+        assert (await c.call_tool("cluster_shutdown", args)).is_error  # states already saved
+
+        assert not (await c.call_tool("cluster_ha_restore", args)).is_error
+        await ops.decide(ops.tg.asked[-1].id, True, "telegram:7")
+    assert ha == {"vm:101": "started", "ct:108": "started", "ct:100": "stopped"}
+    assert not ops.ha_saved.exists()
+
+
+@pytest.mark.anyio
+async def test_cluster_shutdown_keeps_nodes_up_when_ha_does_not_stop(ops) -> None:
+    ops.hostname, ops.ha_stop_poll_s, ops.ha_stop_timeout_s = "elsewhere", 0, 0
+    puts = []
+
+    async def get(path, **kwargs):
+        return {
+            "/cluster/status": [{"type": "node", "name": "node1", "online": 1}],
+            "/cluster/ha/resources": [{"sid": "vm:101", "state": "started"}],
+            "/cluster/resources": [],
+            "/cluster/ha/status/current": [{"type": "service", "sid": "vm:101", "state": "stopping"}],
+        }[path]
+
+    async def put(path, **kwargs):
+        puts.append(path)
+
+    ops.pve.get, ops.pve.put = get, put
+    async with Client(build(ops)) as c:
+        args = {"explanation": "Apaga todo el cluster", "reason": "cambiar la zapatilla"}
+        assert not (await c.call_tool("cluster_shutdown", args)).is_error
+    assert "NOT FOUND" in ops.tg.asked[-1].summary
+    await ops.decide(ops.tg.asked[-1].id, True, "telegram:7")
+    a = ops.store.get(ops.tg.asked[-1].id)
+    assert a.status == approvals.FAILED and "NOT shut down" in a.result
+    assert ops.pve.posts == [] and ops.ha_saved.exists()  # restore can undo it

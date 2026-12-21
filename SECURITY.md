@@ -23,5 +23,5 @@ mcp-proxmox-secure gives an AI assistant access to your infrastructure. It is de
 ## What is out of scope
 
 - Deleting guests, disks or storage, and changing firewall, permissions or cluster networking: no tool exists for these.
-- Proxmox host administration beyond the optional node upgrade cycle (host services, storage, cluster configuration).
+- Proxmox host administration beyond the optional node upgrade cycle and the planned whole-cluster shutdown (host services, storage, cluster configuration).
 - Public exposure: the server has no OAuth and is not meant to face the internet.
