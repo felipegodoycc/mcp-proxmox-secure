@@ -523,6 +523,11 @@ async def test_cluster_shutdown_stops_ha_then_nodes_and_restore_puts_states_back
         assert puts == [] and ops.pve.posts == []  # nothing before approval
         assert (await c.call_tool("cluster_ha_restore", args)).is_error  # nothing saved yet
 
+        async def no_dns(text, reply_to=None):  # Pi-hole was one of the guests just stopped
+            if "shutting down nodes" in text:
+                raise OSError("[Errno -3] Temporary failure in name resolution")
+
+        ops.tg.notify = no_dns
         await ops.decide(ops.tg.asked[-1].id, True, "telegram:7")
         assert ops.store.get(ops.tg.asked[-1].id).status == approvals.DONE
         assert puts == [
