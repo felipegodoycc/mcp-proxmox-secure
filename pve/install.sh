@@ -187,7 +187,7 @@ done < <(
 # Run a command on a node: locally, or over the cluster's root SSH.
 on_node() {
 	local node=$1; shift
-	if [[ $node == "$local_node" ]]; then "$@"; else ssh -o BatchMode=yes "root@${node_ip[$node]:-$node}" -- "$(printf '%q ' "$@")"; fi
+	if [[ $node == "$local_node" ]]; then "$@"; else ssh -o BatchMode=yes -o HostKeyAlias="$node" "root@${node_ip[$node]:-$node}" -- "$(printf '%q ' "$@")"; fi
 }
 
 # Run a bash script inside a guest. Prints its output; returns its exit code.
