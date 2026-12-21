@@ -1,3 +1,4 @@
+import dataclasses
 import json
 
 import anyio
@@ -489,11 +490,16 @@ async def test_cluster_shutdown_stops_ha_then_nodes_and_restore_puts_states_back
         ],
         "/nodes/node1/lxc/108/config": {"onboot": 1},
     }
+    perms = {"node1": 1, "node2": 1}
     puts = []
 
-    async def get(path, **kwargs):
+    async def get(path, /, **kwargs):
         if path == "/cluster/ha/resources":
             return [{"sid": s, "state": v} for s, v in ha.items()]
+        if path == "/access/permissions":
+            assert kwargs["userid"] == "o"  # the ops token id, never its secret
+            node = kwargs["path"].rsplit("/", 1)[1]
+            return {kwargs["path"]: {"Sys.PowerMgmt": perms[node]}}
         if path == "/cluster/ha/status/current":
             status = [{"type": "service", "sid": s, "state": "started" if s in running else "stopped"} for s in ha]
             running.clear()
@@ -507,6 +513,10 @@ async def test_cluster_shutdown_stops_ha_then_nodes_and_restore_puts_states_back
     ops.pve.get, ops.pve.put = get, put
     args = {"explanation": "Apaga todo el cluster", "reason": "cambiar la zapatilla"}
     async with Client(build(ops)) as c:
+        perms["node2"] = 0
+        refused = await c.call_tool("cluster_shutdown", args)
+        assert refused.is_error and "Sys.PowerMgmt on /nodes/node2" in refused.content[0].text
+        perms["node2"] = 1
         assert not (await c.call_tool("cluster_shutdown", args)).is_error
         summary = ops.tg.asked[-1].summary
         assert "vm:101" in summary and "109 other" in summary and "ignored" in summary
@@ -536,12 +546,13 @@ async def test_cluster_shutdown_keeps_nodes_up_when_ha_does_not_stop(ops) -> Non
     ops.hostname, ops.ha_stop_poll_s, ops.ha_stop_timeout_s = "elsewhere", 0, 0
     puts = []
 
-    async def get(path, **kwargs):
+    async def get(path, /, **kwargs):
         return {
             "/cluster/status": [{"type": "node", "name": "node1", "online": 1}],
             "/cluster/ha/resources": [{"sid": "vm:101", "state": "started"}],
             "/cluster/resources": [],
             "/cluster/ha/status/current": [{"type": "service", "sid": "vm:101", "state": "stopping"}],
+            "/access/permissions": {"/nodes/node1": {"Sys.PowerMgmt": 1}},
         }[path]
 
     async def put(path, **kwargs):
@@ -556,3 +567,24 @@ async def test_cluster_shutdown_keeps_nodes_up_when_ha_does_not_stop(ops) -> Non
     a = ops.store.get(ops.tg.asked[-1].id)
     assert a.status == approvals.FAILED and "NOT shut down" in a.result
     assert ops.pve.posts == [] and ops.ha_saved.exists()  # restore can undo it
+
+
+@pytest.mark.anyio
+async def test_guest_config_and_token_permissions_are_reads(ops) -> None:
+    ops.cfg = dataclasses.replace(ops.cfg, pve_ops_token="mcp@pve!ops=SECRET")
+    calls = []
+
+    async def get(path, /, **kwargs):
+        calls.append((path, kwargs))
+        return {"onboot": 1, "hostname": "mcp-proxmox-secure"} if path.endswith("/config") else {"/nodes": {}}
+
+    ops.pve.get = get
+    async with Client(build(ops)) as c:
+        res = await c.call_tool("guest_config", {"vmid": 108})
+        assert not res.is_error and '"onboot": 1' in res.content[0].text
+        assert not (await c.call_tool("mcp_permissions", {"token": "ops", "path": "/nodes"})).is_error
+    assert calls == [
+        ("/nodes/node1/lxc/108/config", {}),
+        ("/access/permissions", {"userid": "mcp@pve!ops", "path": "/nodes"}),
+    ]
+    assert ops.tg.asked == []
