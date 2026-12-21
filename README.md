@@ -53,6 +53,7 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
 | 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, snapshot first for commands |
 | 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
+| 3, whole cluster | `cluster_shutdown`, `cluster_ha_restore` | Telegram; see [Planned cluster shutdown](#planned-cluster-shutdown) |
 | Home Assistant OS (optional) | `ha_status`, `ha_updates`, `ha_log` (read); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram for changes, snapshot of the VM first; see [Home Assistant OS](#home-assistant-os-optional) |
 
 `guest_configure` requests guest configuration changes, including CPU, memory and
@@ -62,7 +63,7 @@ approval. `guest_resize_disk` requests a disk resize; the guest filesystem may n
 separate expansion. Proxmox may require additional storage or SDN permissions, and some
 VM changes take effect after restart. Neither operation automatically takes a snapshot.
 
-There is deliberately no tool to delete guests, disks or storage, or to change firewall rules, permissions or cluster networking. Node upgrades are optional and off by default; other host services are out of scope.
+There is deliberately no tool to delete guests, disks or storage, or to change firewall rules, permissions or cluster networking. Node upgrades are optional and off by default; shutting down every node is only for a planned power-off of the whole cluster; other host services are out of scope.
 
 Output from read tools goes through best-effort secret masking (passwords, tokens, keys, credentials in URLs). Reading a configuration file with credentials needs `guest_run_command`, so it needs your approval.
 
@@ -129,9 +130,9 @@ If an LXC with HA does not fit your setup, you can install the server on a Proxm
 `mcp@pve` gets two privilege-separated tokens that expire after 180 days:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` and `SDN.Audit` on `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` and the `VM.Config.*` privileges (CPU, memory, disk, network, options, hardware type, CD-ROM, cloud-init) and `VM.Replicate` on `/vms`, used only for approved `guest_configure`, `guest_resize_disk`, `replication_create` and `replication_run` requests, plus `Datastore.Audit` (read-only) on `/storage` for `storage_content`: Proxmox lists a guest's disks only to a token that also has `VM.Config.Disk` on it, so that read goes through this token. Every installer run brings these roles up to date. Proxmox still reserves host bind mounts, raw LXC keys, `args` and hook scripts to `root@pam`. The ops token also has `Sys.Console` on `/` without propagation, only for `cluster_ha_rule_set`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` and the `VM.Config.*` privileges (CPU, memory, disk, network, options, hardware type, CD-ROM, cloud-init) and `VM.Replicate` on `/vms`, used only for approved `guest_configure`, `guest_resize_disk`, `replication_create` and `replication_run` requests, plus `Datastore.Audit` (read-only) on `/storage` for `storage_content`: Proxmox lists a guest's disks only to a token that also has `VM.Config.Disk` on it, so that read goes through this token. Every installer run brings these roles up to date. Proxmox still reserves host bind mounts, raw LXC keys, `args` and hook scripts to `root@pam`. The ops token also has `Sys.Console` on `/` without propagation, only for `cluster_ha_rule_set` and the HA resource states of `cluster_shutdown` and `cluster_ha_restore`, and `Sys.PowerMgmt` on `/nodes` (role `MCPPower`), only for `cluster_shutdown`.
 
-Neither has `Sys.Modify` or console access.
+Neither has `Sys.Modify`. `Sys.Console` does not propagate from `/`, so it does not reach a node shell (`/nodes/<node>`).
 
 ## Replication jobs
 
@@ -184,6 +185,46 @@ How: a fourth SSH key, `mcp-node`, goes into root's `authorized_keys` on every n
 someone who takes over the server can, without Telegram, put one node at a time through an upgrade
 and reboot. Leave it off if that is not acceptable. Run the installer again with
 `--node-maintenance no` to remove the key from the nodes.
+
+## Planned cluster shutdown
+
+For work on the cluster's power (a new power strip, a UPS), `cluster_shutdown` powers off
+every node in order, after one approval in Telegram:
+
+1. It saves every HA resource's state to `ha-before-shutdown.json` next to `state.db`.
+2. It sets every started HA resource to `stopped` and waits, up to 15 minutes, until the HA
+   manager reports all of them stopped. Nothing migrates: in a cluster that mixes Intel and AMD
+   nodes a live migration can crash a VM. If one does not stop in time, the nodes stay up and
+   the action fails; `cluster_ha_restore` undoes the stop.
+3. It sets this server's own LXC to `ignored`, so HA leaves it running long enough to send the
+   shutdowns. It finds that LXC by its name, which the installer sets to the hostname
+   `mcp-proxmox-secure`. The LXC needs `onboot=1` (the installer sets it); the request is
+   refused without it, because the server must come back on its own.
+4. It asks every online node to shut down, its own node last. Guests outside HA stop with
+   their node and start again if they have `onboot=1`.
+
+Power the nodes on by hand. Once the cluster is quorate (2 of 3 nodes), call
+`cluster_ha_restore`: after approval it sets every HA resource back to its saved state
+(this server's LXC included) and deletes the file. Guests start where their node-affinity
+rules place them; a stopped guest moves cold, never live. Until you restore, HA guests stay
+stopped. A second `cluster_shutdown` is refused while saved states exist.
+
+**Risk.** This is the one tool that acts on the Proxmox hosts through the API, and it breaks
+the "guests only" rule on purpose. The ops token gains `Sys.PowerMgmt` on `/nodes`: anyone
+holding that token, without going through Telegram, could shut down or reboot every node, and
+change HA states with `Sys.Console` on `/`. The approval is enforced by this server, not by
+Proxmox. Protect the token file as you would a root password. To take the capability away:
+
+```
+pveum acl delete /nodes -token 'mcp@pve!ops' -role MCPPower
+pveum acl delete /nodes -user mcp@pve -role MCPPower
+```
+
+(running the installer again grants it back). If the server's LXC is not found (another
+installation method, a different name), the approval message says so: in that case the server
+may stop before it shuts the nodes down, and you finish by hand with `shutdown -h now` on each
+node and `ha-manager set <sid> --state started` afterwards. The saved states are in the JSON
+file.
 
 ## Home Assistant OS (optional)
 

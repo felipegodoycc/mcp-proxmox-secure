@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `cluster_shutdown` and `cluster_ha_restore`, after approval in Telegram: a planned power-off of the whole cluster that saves and stops every HA resource (no migration), keeps this server's LXC running as `ignored`, shuts down every node (its own last), and after power-on puts the saved HA states back. The ops token gains `Sys.PowerMgmt` on `/nodes` (role `MCPPower`); re-run the installer to apply. See the README for the risk.
+
 - Add Telegram-approved MCP server updates and version/status reporting. Existing installations need one manual installer re-run.
 
 - Add `cluster_ha_rules` and approval-gated `cluster_ha_rule_set` for Proxmox VE 9 node-affinity rules. Re-run the installer to apply the new role.

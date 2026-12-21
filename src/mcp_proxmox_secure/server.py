@@ -9,6 +9,8 @@ Levels:
                SSH actions take a snapshot first. mcp_update reinstalls and restarts this server.
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
+  3 cluster  - planned power-off of the whole cluster: stop every HA resource (saving
+               its state), shut down all nodes; restore the saved HA states after power-on.
   ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
                list of actions after approval with a snapshot of its VM first.
 Nothing here deletes guests, disks or storage, or changes firewall,
@@ -26,6 +28,7 @@ import logging
 import os
 import re
 import shlex
+import socket
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -162,6 +165,8 @@ class Ops:
         self.cfg, self.pve, self.ssh, self.store, self.tg, self.audit = cfg, pve, ssh, store, telegram, audit
         self.ha = ha
         self.node_poll_s, self.node_poll_max = 60, 180  # watch a node cycle for up to 3 hours
+        self.ha_stop_poll_s, self.ha_stop_timeout_s = 5, 900  # cluster_shutdown: wait for HA guests to stop
+        self.hostname = socket.gethostname()  # finds this server's own guest (the installer names it)
         self._watchers: set[asyncio.Task[None]] = set()
         self._messages: dict[str, int] = {}  # action id -> its Telegram approval message, for replies
 
@@ -351,6 +356,10 @@ class Ops:
             self._watchers.add(task)
             task.add_done_callback(self._watchers.discard)
             return out
+        if a.kind == "cluster_shutdown":
+            return await self.shutdown_cluster(a)
+        if a.kind == "cluster_ha_restore":
+            return await self.restore_ha()
         if a.kind == "cluster_ha_rule":
             p = a.params
             data = {k: p[k] for k in ("type", "resources", "nodes", "strict")}
@@ -413,6 +422,82 @@ class Ops:
         lines.append(redact(res.output))
         text = "\n".join(lines)
         return text if res.exit_code == 0 else f"FAILED: {text}"
+
+    @property
+    def ha_saved(self) -> Path:
+        """HA states saved by cluster_shutdown, until cluster_ha_restore puts them back."""
+        return self.cfg.state_db.with_name("ha-before-shutdown.json")
+
+    def own_sid(self, vms: list[dict[str, Any]], ha_sids: set[str]) -> tuple[str | None, dict[str, Any] | None]:
+        """This server's own guest (named like its hostname) and its HA id, if it runs in the cluster."""
+        mine = [v for v in vms if v.get("name") == self.hostname]
+        if len(mine) != 1:
+            return None, None
+        sid = f"{'ct' if mine[0].get('type') == 'lxc' else 'vm'}:{mine[0]['vmid']}"
+        return (sid if sid in ha_sids else None), mine[0]
+
+    async def shutdown_cluster(self, a: Action) -> str:
+        """Save HA states, stop every HA resource, then shut the nodes down, this server's node last."""
+        if self.ha_saved.exists():
+            return f"FAILED: {self.ha_saved} exists from an earlier shutdown; run cluster_ha_restore first"
+        resources = await self.pve.get("/cluster/ha/resources")
+        states = {r["sid"]: r.get("state", "started") for r in resources}
+        tmp = self.ha_saved.with_suffix(".tmp")
+        tmp.write_text(json.dumps(states, indent=1), encoding="utf-8")
+        os.replace(tmp, self.ha_saved)
+        own, own_guest = self.own_sid(await self.pve.get("/cluster/resources", type="vm"), set(states))
+        lines = [f"saved the state of {len(states)} HA resources to {self.ha_saved}"]
+        stop = sorted(s for s, state in states.items() if s != own and state in ("started", "enabled"))
+        for sid in stop:
+            await self.pve.put(f"/cluster/ha/resources/{sid}", state="stopped")
+        lines.append(f"requested stop: {', '.join(stop) or 'none'}")
+        deadline = time.monotonic() + self.ha_stop_timeout_s
+        while True:
+            status = await self.pve.get("/cluster/ha/status/current")
+            services = [e for e in status if e.get("type") == "service" and e.get("sid") in stop]
+            running = sorted(e["sid"] for e in services if e.get("state") != "stopped")
+            if not running:
+                break
+            if time.monotonic() > deadline:
+                lines.append(f"still not stopped after {self.ha_stop_timeout_s}s: {', '.join(running)}")
+                lines.append("nodes NOT shut down; fix those guests, or run cluster_ha_restore to undo")
+                return "FAILED: " + "\n".join(lines)
+            await asyncio.sleep(self.ha_stop_poll_s)
+        lines.append("all HA resources stopped")
+        if own:
+            # ignored: HA leaves this server running so it can send the node shutdowns; the node's own
+            # shutdown then stops it like any guest, and onboot=1 brings it back to run cluster_ha_restore
+            await self.pve.put(f"/cluster/ha/resources/{own}", state="ignored")
+            lines.append(f"{own} (this server) set to ignored; it stops with its node")
+        nodes = sorted(a.params["nodes"], key=lambda n: own_guest is not None and n == own_guest.get("node"))
+        note = f"⏻ <b>HA stopped, shutting down nodes now:</b> {h(', '.join(nodes))}"
+        await self.tg.notify(note + "\nAfter power-on, run <code>cluster_ha_restore</code>.", self._messages.get(a.id))
+        failed = []
+        for node in nodes:
+            try:
+                await self.pve.post(f"/nodes/{node}/status", command="shutdown")
+                lines.append(f"node {node}: shutdown requested")
+            except Exception as e:  # keep going: a node left running is better than half the cluster
+                failed.append(node)
+                lines.append(f"node {node}: shutdown FAILED: {e}")
+        text = "\n".join(lines)
+        return f"FAILED: {text}" if failed else text
+
+    async def restore_ha(self) -> str:
+        """Put back the HA states that cluster_shutdown saved, then forget them."""
+        if not self.ha_saved.exists():
+            return "FAILED: no saved HA states; nothing to restore"
+        saved = json.loads(self.ha_saved.read_text(encoding="utf-8"))
+        current = {r["sid"]: r.get("state", "started") for r in await self.pve.get("/cluster/ha/resources")}
+        lines = []
+        for sid, state in sorted(saved.items()):
+            if sid not in current:
+                lines.append(f"{sid}: no longer an HA resource, skipped")
+            elif current[sid] != state:
+                await self.pve.put(f"/cluster/ha/resources/{sid}", state=state)
+                lines.append(f"{sid}: {current[sid]} -> {state}")
+        self.ha_saved.unlink()
+        return "\n".join(lines or ["every HA resource already had its saved state"])
 
     def snapshots(self, kind: str, vmid: int) -> bool:
         """Whether an approved action of this kind takes a snapshot of the guest first."""
@@ -876,6 +961,82 @@ def build(ops: Ops) -> MCPServer:
         return await ops.request(ctx, "cluster_ha_rule_set", 0, "cluster_ha_rule", params, reason,
                                  f"set HA rule {rule}", target=f"HA rule {rule}", code=code,
                                  explanation=explanation)  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def cluster_shutdown(ctx: Context, explanation: Explanation, reason: Reason) -> str:
+        """Request a planned power-off of the whole cluster (e.g. to work on its power). Needs human approval.
+
+        After approval: saves every HA resource's state, sets them to stopped and waits until they are
+        (nothing migrates), then asks every online node to shut down, this server's own node last.
+        Running guests outside HA stop with their node. Nodes must be powered on by hand; once the
+        cluster is quorate again, call cluster_ha_restore to start the HA resources again.
+        """
+        if ops.ha_saved.exists():
+            raise ToolError("HA states from an earlier cluster_shutdown are still saved; run cluster_ha_restore first")
+        try:
+            cluster = await pve.get("/cluster/status")
+            resources = await pve.get("/cluster/ha/resources")
+            vms = await pve.get("/cluster/resources", type="vm")
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        nodes = sorted(n["name"] for n in cluster if n.get("type") == "node" and n.get("online"))
+        offline = sorted(n["name"] for n in cluster if n.get("type") == "node" and not n.get("online"))
+        states = {r["sid"]: r.get("state", "started") for r in resources}
+        own, own_guest = ops.own_sid(vms, set(states))
+        if own_guest is not None:
+            try:
+                config = await pve.get(f"/nodes/{own_guest['node']}/{own_guest['type']}/{own_guest['vmid']}/config")
+            except PVEError as e:
+                raise ToolError(str(e)) from e
+            if not config.get("onboot"):
+                raise ToolError(f"this server's guest {own_guest['vmid']} lacks onboot=1, so it would not come back"
+                                " to run cluster_ha_restore; set it first (guest_configure onboot=1)")  # fmt: skip
+            me = f"{own_guest['vmid']} on {own_guest['node']}" + (f" (HA {own}: set to ignored)" if own else "")
+        else:
+            me = f"NOT FOUND (no single guest named {ops.hostname}): if it runs in this cluster it may stop early"
+        stop = sorted(s for s, state in states.items() if s != own and state in ("started", "enabled"))
+        ha_ids = {s.split(":")[1] for s in states}
+        others = sorted(f"{v['vmid']} {v.get('name', '')}".strip() for v in vms
+                        if v.get("status") == "running" and str(v["vmid"]) not in ha_ids)  # fmt: skip
+        what = "\n".join([
+            "power off the whole cluster",
+            f"1. HA resources set to stopped, waiting for all (up to {ops.ha_stop_timeout_s // 60} min):"
+            f" {', '.join(stop) or 'none'}",
+            f"2. Nodes shut down: {', '.join(nodes)}" + (f" (offline: {', '.join(offline)})" if offline else ""),
+            f"Running guests outside HA (stopped with their node, back if onboot): {', '.join(others) or 'none'}",
+            f"This MCP server: {me}",
+        ])  # fmt: skip
+        return await ops.request(ctx, "cluster_shutdown", 0, "cluster_shutdown", {"nodes": nodes}, reason, what,
+                                 target=f"cluster ({len(nodes)} nodes)", explanation=explanation,
+                                 fixed="Stops every HA guest without migrating any, then shuts down every node."
+                                 " Someone must power the nodes on again and run cluster_ha_restore;"
+                                 " until then HA guests stay stopped.")  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def cluster_ha_restore(ctx: Context, explanation: Explanation, reason: Reason) -> str:
+        """After cluster_shutdown and power-on: request putting back the saved HA states. Needs human approval.
+
+        Each resource starts where its node-affinity rules place it; stopped guests do not live-migrate.
+        """
+        if not ops.ha_saved.exists():
+            raise ToolError("no HA states saved by cluster_shutdown; nothing to restore")
+        try:
+            cluster = await pve.get("/cluster/status")
+            resources = await pve.get("/cluster/ha/resources")
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        if not any(c.get("type") == "cluster" and c.get("quorate") for c in cluster):
+            raise ToolError("the cluster is not quorate yet; wait until enough nodes are online")
+        offline = sorted(n["name"] for n in cluster if n.get("type") == "node" and not n.get("online"))
+        saved = json.loads(ops.ha_saved.read_text(encoding="utf-8"))
+        current = {r["sid"]: r.get("state", "started") for r in resources}
+        changes = {s: f"{current.get(s, 'missing')} -> {v}" for s, v in sorted(saved.items()) if current.get(s) != v}
+        what = "restore the HA states saved before the cluster shutdown"
+        if offline:
+            what += f"\nNodes still offline: {', '.join(offline)} (their guests start elsewhere or wait)"
+        return await ops.request(ctx, "cluster_ha_restore", 0, "cluster_ha_restore", {}, reason, what,
+                                 target="cluster HA resources", code=json.dumps(changes, indent=1) if changes else
+                                 "no changes", explanation=explanation)  # fmt: skip
 
     @mcp.tool(annotations=IMPACT)
     async def replication_create(
