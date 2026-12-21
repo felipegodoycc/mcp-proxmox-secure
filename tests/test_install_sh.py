@@ -70,7 +70,7 @@ out=$(VMID=$3 guest "${9}")  # qm guest exec <vmid> --timeout 600 -- bash -c <sc
 perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$out"
 """,
     # nodo2 over the cluster SSH: run the quoted command locally
-    "ssh": 'shift 4; echo "ssh $*" >>"$LOG"; eval "$*"',
+    "ssh": 'shift 6; echo "ssh $*" >>"$LOG"; eval "$*"',
     "whiptail": "exit 1",
     "pveam": r"""echo "pveam $*" >>"$LOG"
 [[ $1 == available ]] && echo "system debian-13-standard_13.1-2_amd64.tar.zst amd64"; :""",
