@@ -50,7 +50,7 @@ class PVE:
             raise PVEError(f"{method} {path}: HTTP {resp.status_code} {resp.reason_phrase} {resp.text[:300]}")
         return resp.json().get("data")
 
-    async def get(self, path: str, ops: bool = False, **params: Any) -> Any:
+    async def get(self, path: str, /, ops: bool = False, **params: Any) -> Any:
         return await self._call("GET", path, ops=ops, params=params or None)
 
     async def post(self, path: str, **data: Any) -> Any:

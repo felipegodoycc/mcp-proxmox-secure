@@ -423,6 +423,11 @@ class Ops:
         text = "\n".join(lines)
         return text if res.exit_code == 0 else f"FAILED: {text}"
 
+    def token_id(self, token: str) -> str:
+        """User and token name (mcp@pve!ops) of a configured token, without its secret."""
+        secret = {"read": self.cfg.pve_read_token, "ops": self.cfg.pve_ops_token}[token]
+        return secret.split("=", 1)[0]
+
     @property
     def ha_saved(self) -> Path:
         """HA states saved by cluster_shutdown, until cluster_ha_restore puts them back."""
@@ -693,6 +698,22 @@ def build(ops: Ops) -> MCPServer:
         """Snapshots of a guest, including the automatic ones taken before approved actions."""
         path = await api(ctx, "guest_snapshots", pve.guest_path(vmid))
         return dump(await api(ctx, "guest_snapshots", pve.get(f"{path}/snapshot")))
+
+    @mcp.tool(annotations=READ)
+    async def guest_config(ctx: Context, vmid: Vmid) -> str:
+        """Proxmox configuration of a guest (onboot, hostname, CPU, memory, disks, network...), secrets masked."""
+        path = await api(ctx, "guest_config", pve.guest_path(vmid))
+        return dump(await api(ctx, "guest_config", pve.get(f"{path}/config")))
+
+    @mcp.tool(annotations=READ)
+    async def mcp_permissions(
+        ctx: Context,
+        token: Literal["read", "ops"],
+        path: Annotated[str | None, Field(pattern=r"^/[A-Za-z0-9_./!@-]{0,200}$")] = None,
+    ) -> str:
+        """Effective Proxmox privileges of this server's read or ops token, on one path or on every path with an ACL."""
+        params = {"userid": ops.token_id(token), **({"path": path} if path else {})}
+        return dump(await api(ctx, "mcp_permissions", pve.get("/access/permissions", **params)))
 
     # ---- level 0: inside guests (SSH, read dispatcher) ----
 
@@ -994,6 +1015,13 @@ def build(ops: Ops) -> MCPServer:
             me = f"{own_guest['vmid']} on {own_guest['node']}" + (f" (HA {own}: set to ignored)" if own else "")
         else:
             me = f"NOT FOUND (no single guest named {ops.hostname}): if it runs in this cluster it may stop early"
+        for node in nodes:  # the read token (Sys.Audit on /) may read the ops token's permissions
+            try:
+                perms = await pve.get("/access/permissions", path=f"/nodes/{node}", userid=ops.token_id("ops"))
+            except PVEError as e:
+                raise ToolError(str(e)) from e
+            if not perms.get(f"/nodes/{node}", {}).get("Sys.PowerMgmt"):
+                raise ToolError(f"the ops token lacks Sys.PowerMgmt on /nodes/{node}; re-run the installer")
         stop = sorted(s for s, state in states.items() if s != own and state in ("started", "enabled"))
         ha_ids = {s.split(":")[1] for s in states}
         others = sorted(f"{v['vmid']} {v.get('name', '')}".strip() for v in vms
