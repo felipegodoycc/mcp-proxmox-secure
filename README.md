@@ -209,6 +209,12 @@ Power the nodes on by hand. Once the cluster is quorate (2 of 3 nodes), call
 rules place them; a stopped guest moves cold, never live. Until you restore, HA guests stay
 stopped. A second `cluster_shutdown` is refused while saved states exist.
 
+If your DNS server (e.g. Pi-hole) is one of the HA guests, it stops in step 2: the node
+shutdowns use the nodes' IP addresses and do not need it, but the Telegram notice may not
+arrive. After power-on your clients may not resolve this server's name until DNS is back:
+start the DNS guest first (`ha-manager set ct:<id> --state started`) or put the server's name
+in your hosts file.
+
 **Risk.** This is the one tool that acts on the Proxmox hosts through the API, and it breaks
 the "guests only" rule on purpose. The ops token gains `Sys.PowerMgmt` on `/nodes`: anyone
 holding that token, without going through Telegram, could shut down or reboot every node, and

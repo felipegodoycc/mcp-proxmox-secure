@@ -476,7 +476,11 @@ class Ops:
             lines.append(f"{own} (this server) set to ignored; it stops with its node")
         nodes = sorted(a.params["nodes"], key=lambda n: own_guest is not None and n == own_guest.get("node"))
         note = f"⏻ <b>HA stopped, shutting down nodes now:</b> {h(', '.join(nodes))}"
-        await self.tg.notify(note + "\nAfter power-on, run <code>cluster_ha_restore</code>.", self._messages.get(a.id))
+        try:  # DNS may be one of the guests just stopped: Telegram must not block the node shutdowns
+            note += "\nAfter power-on, run <code>cluster_ha_restore</code>."
+            await self.tg.notify(note, self._messages.get(a.id))
+        except Exception as e:
+            lines.append(f"Telegram notice not sent: {e}")
         failed = []
         for node in nodes:
             try:

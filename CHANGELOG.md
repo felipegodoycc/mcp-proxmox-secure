@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: `cluster_shutdown` failed with `Temporary failure in name resolution` and left the nodes up when the DNS server was one of the HA guests it had just stopped: the Telegram notice before the node shutdowns is now best-effort.
 - Add read tools `guest_config` (a guest's Proxmox configuration, secrets masked) and `mcp_permissions` (effective privileges of this server's read or ops token, through `/access/permissions`; no new privilege). `cluster_shutdown` now refuses early when the ops token lacks `Sys.PowerMgmt` on a node.
 - Fix: the installer reaches other nodes with `HostKeyAlias=<node>`, as Proxmox VE 9 stores node host keys by name.
 

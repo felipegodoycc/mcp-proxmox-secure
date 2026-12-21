@@ -204,6 +204,12 @@ reglas de afinidad; un guest detenido se mueve en frío, nunca en vivo. Mientras
 los guests HA siguen detenidos. Un segundo `cluster_shutdown` se rechaza mientras haya estados
 guardados.
 
+Si tu servidor DNS (por ejemplo Pi-hole) es uno de los guests HA, se detiene en el paso 2: los
+apagados de los nodos usan las IP de los nodos y no lo necesitan, pero puede que el aviso de
+Telegram no llegue. Al volver, tus clientes quizás no resuelvan el nombre de este servidor hasta
+que vuelva el DNS: arranca primero el guest DNS (`ha-manager set ct:<id> --state started`) o pon
+el nombre del servidor en tu archivo hosts.
+
 **Riesgo.** Es la única herramienta que actúa sobre los hosts de Proxmox por la API, y rompe a
 propósito la regla de "solo guests". El token ops gana `Sys.PowerMgmt` en `/nodes`: quien
 tenga ese token, sin pasar por Telegram, podría apagar o reiniciar todos los nodos, y cambiar
