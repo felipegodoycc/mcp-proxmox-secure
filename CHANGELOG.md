@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: the `MCPPower` ACL on `/nodes` replaced the inherited `MCPRead`, so node reads returned HTTP 403 (`Sys.Audit`): `node_journal`, `node_updates`, task status, and with it every approved change that takes a snapshot first. The installer now grants both roles there. Re-run it, or run `pveum acl modify /nodes -user mcp@pve -role MCPRead` on a node.
 - Add read tools `guest_config` (a guest's Proxmox configuration, secrets masked) and `mcp_permissions` (effective privileges of this server's read or ops token, through `/access/permissions`; no new privilege). `cluster_shutdown` now refuses early when the ops token lacks `Sys.PowerMgmt` on a node.
 - Fix: the installer reaches other nodes with `HostKeyAlias=<node>`, as Proxmox VE 9 stores node host keys by name.
 

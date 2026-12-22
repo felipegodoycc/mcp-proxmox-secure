@@ -23,7 +23,8 @@ pveum acl modify / -user mcp@pve -role MCPRead
 pveum acl modify /vms -user mcp@pve -role MCPRead,MCPOps
 # the ops token is privilege-separated: Sys.Console must be on the user too for cluster_ha_rule_set
 pveum acl modify / -user mcp@pve -role MCPHARules -propagate 0
-pveum acl modify /nodes -user mcp@pve -role MCPPower
+# a role on a deeper path replaces the inherited ones, so /nodes must repeat MCPRead or node reads get 403
+pveum acl modify /nodes -user mcp@pve -role MCPRead,MCPPower
 
 for t in read ops; do
 	if pveum user token list mcp@pve --output-format json | grep -q "\"tokenid\":\"$t\""; then
