@@ -681,6 +681,8 @@ def test_every_run_updates_the_roles(env, tmp_path):
     log = Path(env["LOG"]).read_text()
     assert log.count("role add MCPHARules -privs Sys.Console") == 2
     assert log.count("acl modify / -token mcp@pve!ops -role MCPHARules -propagate 0") == 2
+    # an ACL on /nodes replaces what / grants there: without MCPRead every node read is a 403
+    assert "acl modify /nodes -user mcp@pve -role MCPRead,MCPPower" in Path(env["LOG"]).read_text()
 
 
 def test_add_client_creates_one_more_named_token(env, tmp_path):
