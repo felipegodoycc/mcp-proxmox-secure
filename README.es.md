@@ -62,7 +62,7 @@ La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo 
 
 ## Actualización
 
-Las instalaciones existentes necesitan volver a ejecutar el instalador manualmente una vez para instalar el actualizador. Tras la aprobaci?n en Telegram, `mcp_update` descarga una etiqueta de versi?n (`vX.Y.Z`) o `main` del repositorio fijo de GitHub, reinstala y reinicia este servidor; consulta el resultado con `mcp_version`. Los cambios de roles de Proxmox a?n requieren volver a ejecutar `pve/install.sh`.
+Las instalaciones existentes necesitan volver a ejecutar el instalador manualmente una vez para instalar el actualizador. Tras la aprobación en Telegram, `mcp_update` descarga una etiqueta de versión (`vX.Y.Z`) o `main` del repositorio fijo de GitHub, reinstala y reinicia este servidor; consulta el resultado con `mcp_version`. Los cambios de roles de Proxmox aún requieren volver a ejecutar `pve/install.sh`.
 
 ## Requisitos
 
