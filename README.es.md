@@ -28,7 +28,7 @@ La mayoría de los MCP para Proxmox protegen las escrituras con un argumento `co
 mcp-proxmox-secure saca la decisión del canal del modelo:
 
 - **Las lecturas corren libres**, pero solo a través de comandos fijos y validados. El guest aplica la misma lista permitida, así que ni una llave de lectura robada puede cambiar nada.
-- **Los cambios nunca se ejecutan dentro de la llamada.** Quedan en cola, te llegan a Telegram con el comando exacto y se ejecutan solo si un usuario autorizado pulsa *Aprobar* antes de que la solicitud expire. Un botón repetido o reenviado no ejecuta nada.
+- **Los cambios nunca se ejecutan sin tu aprobación.** Quedan en cola, te llegan a Telegram con el comando exacto y se ejecutan solo si un usuario autorizado pulsa *Aprobar* antes de que la solicitud expire. Un botón repetido o reenviado no ejecuta nada. La llamada avisa al cliente que se espera autorización y aguarda el resultado hasta un minuto; después devuelve el id de la acción, la solicitud sigue vigente y el cliente comprueba con `action_status`.
 - **Antes de cada cambio aprobado dentro de un guest se toma un snapshot**, para volver atrás en un paso. El servidor borra sus snapshots automáticos tras unos días.
 - **Todo queda auditado**: una línea JSON por llamada en el servidor, el log de tareas de Proxmox para las acciones por API y el journal del guest para cada comando que recibe.
 
@@ -302,6 +302,8 @@ Codex (`~/.codex/config.toml`, con el token en la variable de entorno `PROXMOX_M
 url = "http://<servidor-mcp>:8765/mcp"
 bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 ```
+
+Las llamadas que requieren aprobación esperan hasta 60 segundos, así que dale a cualquier cliente un timeout de herramienta mayor.
 
 Usa `https://` una vez activado HTTPS (ver [HTTPS sin exponer el servidor](#https-sin-exponer-el-servidor)). Cualquier cliente que hable Streamable HTTP y pueda enviar un token bearer funciona igual.
 

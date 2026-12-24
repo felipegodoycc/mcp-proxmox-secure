@@ -28,7 +28,7 @@ Most Proxmox MCP servers gate writes with a `confirm: true` argument. The model 
 mcp-proxmox-secure moves the decision out of the model's channel:
 
 - **Reads run freely**, but only through fixed, validated commands. The guest enforces the same allowlist, so even a stolen read key cannot change anything.
-- **Changes never run in the tool call.** They are queued, sent to you on Telegram with the exact command, and run only when an allowed Telegram user presses *Approve* before the request expires. A replayed or doubled button press runs nothing.
+- **Changes never run without your approval.** They are queued, sent to you on Telegram with the exact command, and run only when an allowed Telegram user presses *Approve* before the request expires. A replayed or doubled button press runs nothing. The tool call tells the client that approval is needed and waits up to one minute for the result; after that it returns the action id, the request stays valid, and the client checks with `action_status`.
 - **A snapshot is taken before every approved change** inside a guest, so you can roll back in one step. The server deletes its own automatic snapshots after a few days.
 - **Everything is audited**: one JSON line per call on the server, the Proxmox task log for API actions, and the guest's journal for every command it receives.
 
@@ -292,6 +292,8 @@ Codex (`~/.codex/config.toml`, token in the `PROXMOX_MCP_TOKEN` environment vari
 url = "http://<mcp-server>:8765/mcp"
 bearer_token_env_var = "PROXMOX_MCP_TOKEN"
 ```
+
+Calls that need approval wait up to 60 seconds, so give any client a tool timeout above that.
 
 Use `https://` once HTTPS is on (see [HTTPS without exposing the server](#https-without-exposing-the-server)). Any client that speaks Streamable HTTP and can send a bearer token works the same way.
 

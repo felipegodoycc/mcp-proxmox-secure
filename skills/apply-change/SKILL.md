@@ -13,13 +13,13 @@ description: Request an agreed change through mcp-proxmox-secure, have the user 
 
 ## Request
 
-1. Call the tool with `explanation` and `reason` (see `propose-change`).
-2. Tell the user right away: the action id, that it is waiting for approval in Telegram, and how long it stays valid.
+1. Tell the user to expect an approval request in Telegram, then call the tool with `explanation` and `reason` (see `propose-change`). The call waits up to one minute for approval and execution.
+2. If it returns an end state, use it. If the minute ran out, tell the user the action id, whether it is still waiting for approval or already running, and how long the request stays valid. Do not request it again.
 3. The server takes the snapshot (when configured) and runs the change only after approval.
 
 ## Track
 
-- Check `action_status` with the id: once after telling the user, then only when they say they decided, or at growing intervals. Do not poll in a tight loop.
+- After the minute ran out, check `action_status` with the id only when they say they decided, or at growing intervals. Do not poll in a tight loop.
 - End states:
 
 | Status | Do |
