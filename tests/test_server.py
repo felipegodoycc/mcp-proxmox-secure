@@ -40,6 +40,12 @@ async def test_change_waits_for_approval_then_snapshots_and_runs(ops) -> None:
     assert ops.ssh.ops_calls == []  # nothing ran yet
     action = ops.tg.asked[0]
     assert "systemctl restart n8n" in action.summary
+    text = res.content[0].text
+    assert f"Action {action.id}: wait ended after 0 s" in text
+    assert "Still waiting for approval in Telegram" in text
+    assert "15 min from the request" in text and "Nothing has run yet" in text
+    assert "action_status" in text and "Do not request it again" in text
+    assert ops.store.get(action.id).status == approvals.PENDING
 
     await ops.decide(action.id, True, "telegram:7:felipe")
     assert ops.pve.posts[0][0] == "/nodes/node1/lxc/107/snapshot"  # snapshot first
@@ -48,6 +54,42 @@ async def test_change_waits_for_approval_then_snapshots_and_runs(ops) -> None:
 
     await ops.decide(action.id, True, "telegram:7:felipe")  # replay
     assert len(ops.ssh.ops_calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [approvals.DONE, approvals.REJECTED, approvals.RUNNING])
+async def test_action_during_wait(ops, status) -> None:
+    ops.approval_wait_s, ops.approval_poll_s = (0.05 if status == approvals.RUNNING else 30), 0.005
+    messages = []
+
+    async def on_progress(progress, total, message):
+        messages.append(message)
+        action = ops.tg.asked[0]
+        if status == approvals.RUNNING:
+            ops.store.claim(action.id, "telegram:7:felipe")
+        else:
+            await ops.decide(action.id, status == approvals.DONE, "telegram:7:felipe")
+
+    async with Client(build(ops)) as c:
+        with anyio.fail_after(10):
+            res = await c.call_tool(
+                "guest_restart_service",
+                {"explanation": "what it does", "vmid": 107, "unit": "n8n", "reason": "n8n is stuck"},
+                progress_callback=on_progress,
+            )
+    action = ops.tg.asked[0]
+    assert f"Action {action.id} is waiting for human approval in Telegram" in messages[0]
+    text = res.content[0].text
+    if status == approvals.RUNNING:
+        assert f"Action {action.id}: wait ended after 0.05 s" in text
+        assert "Approved and still running" in text and "action_status" in text
+        assert ops.store.get(action.id).status == approvals.RUNNING
+    else:
+        assert f"Action {action.id}: {status} by telegram:7:felipe" in text
+        if status == approvals.DONE:
+            assert "restarted" in text
+        else:
+            assert ops.ssh.ops_calls == [] and ops.pve.posts == []
 
 
 @pytest.mark.anyio

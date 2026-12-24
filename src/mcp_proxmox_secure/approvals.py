@@ -1,8 +1,8 @@
 """Pending actions and their approval by a person in Telegram.
 
-A tool that changes something never runs it in the same call: it stores the
-exact action, sends it to Telegram with Approve and Reject buttons, and returns
-an id. Only a button press from an allowed Telegram user, in the configured
+A tool that changes something never runs it by itself: it stores the exact
+action, sends it to Telegram with Approve and Reject buttons, and waits up to a
+minute for the outcome before returning the id. Only a button press from an allowed Telegram user, in the configured
 chat, before the action expires, moves it on. The pending -> running transition
 is a single conditional UPDATE, so a replayed or doubled callback runs nothing.
 """

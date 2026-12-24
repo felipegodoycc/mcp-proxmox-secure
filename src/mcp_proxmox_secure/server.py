@@ -4,9 +4,9 @@ Levels:
   0 read     - cluster state and fixed diagnostics inside guests; no approval.
   1 low      - start a stopped guest, take a snapshot; no approval, audited.
   2 impact   - restart services or containers, upgrade packages, run a command,
-               shut down, reboot or roll back a guest. These only queue the
-               action; it runs after a person approves it in Telegram, and
-               SSH actions take a snapshot first. mcp_update reinstalls and restarts this server.
+               shut down, reboot or roll back a guest. These run only
+               after a person approves them in Telegram, and SSH actions
+               take a snapshot first. mcp_update reinstalls and restarts this server.
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
   3 cluster  - planned power-off of the whole cluster: stop every HA resource (saving
@@ -87,9 +87,10 @@ INSTRUCTIONS = """\
 Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
 For Home Assistant OS, when the ha_* tools are present, use them instead of SSH.
 Read tools run immediately. Tools that change something (restarts, upgrades,
-commands, power, rollback) do not run immediately: they return an action id and
-wait for a human to approve them in Telegram. Check the outcome with
-action_status. Never try to work around an approval or a refusal. Prefer
+commands, power, rollback) require human approval in Telegram. The call waits up
+to 60 seconds for approval and execution. If still pending or running, check
+action_status with the returned id and do not request the action again.
+Never try to work around an approval or a refusal. Prefer
 reading logs and status before proposing a change. In explanation, say plainly
 what the action will do and what it interrupts; in reason, why it is needed. The
 approver reads both, in the user's language. Do not read secrets or configuration files with
@@ -164,6 +165,7 @@ class Ops:
                  ha: HA | None = None) -> None:  # fmt: skip
         self.cfg, self.pve, self.ssh, self.store, self.tg, self.audit = cfg, pve, ssh, store, telegram, audit
         self.ha = ha
+        self.approval_wait_s, self.approval_poll_s = 60, 1  # wait for approval and execution
         self.node_poll_s, self.node_poll_max = 60, 180  # watch a node cycle for up to 3 hours
         self.ha_stop_poll_s, self.ha_stop_timeout_s = 5, 900  # cluster_shutdown: wait for HA guests to stop
         self.hostname = socket.gethostname()  # finds this server's own guest (the installer names it)
@@ -252,9 +254,36 @@ class Ops:
         except Exception as e:
             self.store.finish(a.id, approvals.FAILED, f"could not send the approval request: {e}", approvals.PENDING)
             raise ToolError(f"could not send the approval request to Telegram: {e}") from e
+        deadline = time.monotonic() + self.approval_wait_s
+        try:
+            await ctx.report_progress(
+                0,
+                message=f"Action {a.id} is waiting for human approval in Telegram. Nothing has run yet. "
+                f"This call waits up to {self.approval_wait_s} s for approval and execution.",
+            )
+        except Exception:
+            log.exception("could not report progress for action %s", a.id)
+
+        while True:
+            current = self.store.get(a.id)
+            if current is None:
+                raise ToolError("unknown action id")
+            if current.status not in (approvals.PENDING, approvals.RUNNING):
+                by = f" by {current.approver}" if current.approver else ""
+                return f"Action {a.id}: {current.status}{by}\n{current.result or ''}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(self.approval_poll_s, remaining))
+
+        state = "Approved and still running."
+        if current.status == approvals.PENDING:
+            state = (
+                f"Still waiting for approval in Telegram. Expires in {ttl} min from the request. Nothing has run yet."
+            )
         return (
-            f"Action {a.id} is waiting for human approval in Telegram (expires in {ttl} min). "
-            f"Nothing has run yet. Call action_status with this id to see the outcome."
+            f"Action {a.id}: wait ended after {self.approval_wait_s} s. {state} "
+            "This call no longer waits. Check manually with action_status. Do not request it again."
         )
 
     async def decide(self, action_id: str, approved: bool, approver: str, message_id: int | None = None) -> None:
