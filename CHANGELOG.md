@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-24)
 
 - Tools that need approval now tell the client that approval is expected (MCP progress notification) and wait up to one minute for approval and execution, returning the result directly. After that the call returns the action id; the request stays valid and the client checks with `action_status`. Clients need a tool timeout above 60 seconds.
 - Fix: the `MCPPower` ACL on `/nodes` replaced the inherited `MCPRead`, so node reads returned HTTP 403 (`Sys.Audit`): `node_journal`, `node_updates`, task status, and with it every approved change that takes a snapshot first. The installer now grants both roles there. Re-run it, or run `pveum acl modify /nodes -user mcp@pve -role MCPRead` on a node.
