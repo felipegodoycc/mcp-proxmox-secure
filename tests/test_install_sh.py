@@ -1,5 +1,6 @@
 """Runs pve/install.sh against stubbed Proxmox commands (pvesh, pveum, pct, qm, ssh, pveam, pvesr, ha-manager)."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -338,7 +339,7 @@ def test_asks_again_for_an_ip_without_prefix(env, tmp_path):
     token = tmp_path / "tg"
     token.write_text("123:abc\n")
     master, slave = pty.openpty()
-    os.write(master, b"192.0.2.70\n192.0.2.70/24\n\n\n")  # last: LXC creation and node maintenance, default no
+    os.write(master, b"192.0.2.70\n192.0.2.70/24\n\n")  # last: permissions, keep the default
     r = subprocess.run(
         [
             str(REPO / "pve/install.sh"),
@@ -501,7 +502,7 @@ def test_vm_without_agent_rebooted_on_request_is_paired(env, tmp_path):
     token = tmp_path / "tg"
     token.write_text("123:abc\n")
     master, slave = pty.openpty()
-    os.write(master, b"yes\nyes\n\n\n")  # agent option, reboot, LXC creation and node maintenance (default no)
+    os.write(master, b"yes\nyes\n\n")  # agent option, reboot, permissions (default)
     r = subprocess.run(
         [
             *CMD_NONE,
@@ -685,7 +686,7 @@ def test_lxc_creation_is_opt_in_kept_and_removable(env, tmp_path):
         # both: the token is privilege-separated; MCPRead again: a deeper path replaces inherited roles
         assert f"acl modify {path} -user mcp@pve -role MCPRead,{role}" in calls
         assert f"acl modify {path} -token mcp@pve!ops -role MCPRead,{role}" in calls
-    assert "role add MCPCreateCT -privs VM.Allocate" in calls
+    assert "role add MCPCreateCT -privs VM.Allocate,VM.PowerMgmt,VM.Config.CPU," in calls
     assert "VM.Allocate" not in next(line for line in calls.splitlines() if "role add MCPOps" in line)
     lines = keys.read_text().splitlines()
     assert lines[0] == "ssh-rsa AAAAother root@nodo2" and len(lines) == 2
@@ -721,6 +722,97 @@ def test_lxc_creation_is_opt_in_kept_and_removable(env, tmp_path):
     assert run(env, out, "--guests", "none", "--create-lxc", "no").returncode == 0
     assert keys.read_text() == ""
     assert "create" not in tomllib.loads((out / "config.toml").read_text())
+
+
+def granted(out):
+    return tomllib.loads((out / "config.toml").read_text())["permissions"]["granted"]
+
+
+LEGACY = ["power", "snapshots", "config", "replication", "ha-rules", "cluster-shutdown", "commands"]
+
+
+def test_permissions_are_kept_narrowed_and_restored(env, tmp_path):
+    out, log = tmp_path / "cfg", Path(env["LOG"])
+    r = run(env, out, "--guests", "103", "--ops-guests", "103")
+    assert r.returncode == 0, r.stderr
+    assert granted(out) == LEGACY and "ops 103" in log.read_text()
+
+    # written by hand above the generated part: respected, and not duplicated
+    config = out / "config.toml"
+    generated = config.read_text().replace("[permissions]\ngranted = ", "# old ")
+    config.write_text('[permissions]\n# mine\ngranted=[\n  "power",\n] # only this\n' + generated)
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert granted(out) == ["power"]
+    assert run(env, out, "--guests", "none", "--permissions", ",".join(LEGACY)).returncode == 0
+    log.unlink()
+
+    # an installation from before this choice: a plain re-run changes nothing
+    config.write_text(config.read_text().replace("[permissions]\ngranted = ", "# old "))
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert granted(out) == LEGACY and "acl delete" not in log.read_text()
+
+    acl = [("/vms", "MCPOps"), ("/", "MCPHARules"), ("/nodes", "MCPPower"), ("/", "MCPRead")]
+    (tmp_path / "acl.json").write_text(
+        json.dumps(
+            [{"path": p, "type": "token", "ugid": "mcp@pve!ops", "roleid": r} for p, r in acl]
+            + [{"path": "/vms", "type": "user", "ugid": "mcp@pve2", "roleid": "MCPPower"}]  # not ours
+        )
+    )
+    log.unlink()
+    r = run(env, out, "--guests", "103", "--ops-guests", "103", "--permissions", "snapshots,power")
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text()
+    assert granted(out) == ["power", "snapshots"] and "permissions: power snapshots" in r.stdout
+    assert "role add MCPOps -privs VM.PowerMgmt,VM.Snapshot,VM.Snapshot.Rollback\n" in calls
+    assert [line.split("delete ")[1] for line in calls.splitlines() if "acl delete" in line] == [
+        "/ -token mcp@pve!ops -role MCPHARules",
+        "/nodes -token mcp@pve!ops -role MCPPower",
+    ]
+    assert "MCPHARules" not in calls.split("acl delete /nodes")[1]  # not granted again
+    assert not (out / "ssh/mcp-ops").exists() and "ops 103" not in calls  # the root key is really gone
+    assert "paired read-only" in r.stdout
+
+    log.unlink()
+    r = run(env, out, "--guests", "none", "--permissions", "none")
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text()
+    assert granted(out) == [] and "none (read only)" in r.stdout
+    assert "acl delete /vms -token mcp@pve!ops -role MCPOps" in calls and "role add MCPOps" not in calls
+    assert "acl modify /vms -user mcp@pve -role MCPRead\n" in calls
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert granted(out) == []  # none is kept too
+
+    r = run(env, out, "--guests", "none", "--permissions", ",".join(LEGACY))
+    assert r.returncode == 0, r.stderr
+    assert granted(out) == LEGACY and (out / "ssh/mcp-ops").exists() and "Pair again" in r.stdout
+
+
+def test_permissions_are_validated_before_anything_changes(env, tmp_path):
+    for args in (["--permissions", "power,root"], ["--reconfigure", "permissions"], ["--reconfigure", "x"]):
+        r = run(env, tmp_path / "cfg", "--guests", "none", *args)
+        assert r.returncode != 0 and "permissions" in r.stderr, args
+    assert not (tmp_path / "cfg").exists()
+
+
+def test_reconfigure_permissions_explains_and_asks(env, tmp_path):
+    import pty
+
+    out = tmp_path / "cfg"
+    args = ["--guests", "none", "--telegram-chat-id", "1", "--telegram-approver", "1"]
+    assert run(env, out, *args).returncode == 0
+    (out / "secrets/telegram-bot-token").write_text("123:abc\n")
+    master, slave = pty.openpty()
+    os.write(master, b"power,rooot\npower, commands\n")
+    r = subprocess.run(
+        [*CMD_NONE, str(out), *args, "--reconfigure", "permissions"],
+        env=env, stdin=slave, capture_output=True, text=True, timeout=30,
+    )  # fmt: skip
+    os.close(master)
+    os.close(slave)
+    assert r.returncode == 0, r.stderr
+    assert "'power,rooot' is not valid" in r.stderr and granted(out) == ["power", "commands"]
+    for name in [*LEGACY, "node-maintenance", "create-lxc"]:
+        assert f"\n  {name} " in r.stdout, name
 
 
 def test_new_lxc_with_a_leftover_replication_job_is_warned_not_reused(env, tmp_path):

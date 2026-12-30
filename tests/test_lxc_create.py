@@ -204,6 +204,19 @@ async def test_pair_only_takes_containers_of_the_pool(lxc) -> None:
 
 
 @pytest.mark.anyio
+async def test_pair_without_the_commands_permission_is_read_only(lxc) -> None:
+    async def guest(vmid):
+        return {"vmid": 120, "type": "lxc", "node": "node1", "status": "running", "pool": "mcp-created"}
+
+    lxc.pve.guest = guest
+    object.__setattr__(lxc.cfg, "permissions", frozenset())
+    async with Client(build(lxc)) as c:
+        r = await c.call_tool("lxc_pair", {"vmid": 120, "access": "ops", **WHY})
+        assert r.is_error and "commands" in r.content[0].text
+        assert not (await c.call_tool("lxc_pair", {"vmid": 120, "access": "read", **WHY})).is_error
+
+
+@pytest.mark.anyio
 async def test_tools_are_absent_unless_configured(ops) -> None:
     object.__setattr__(ops.cfg, "create", None)
     async with Client(build(ops)) as c:

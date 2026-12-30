@@ -43,6 +43,7 @@ in_ct() { pct exec "$vmid" -- bash -c "$1"; }
 pair() {
 	local vmid=$1 access=$2 from args ip='' hostkey
 	[[ $(pct status "$vmid") == *running* ]] || die "container $vmid must be running"
+	[[ $access == read || -s $LIB/mcp-ops.pub ]] || die "the commands permission is off: only read access"
 	from=$(<"$LIB/from")
 	for _ in $(seq "$NET_TRIES"); do # a container that has just started may still be waiting for DHCP
 		ip=$(in_ct "ip -o route get $from | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'" 2>/dev/null </dev/null | tr -d '[:space:]') || true

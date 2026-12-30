@@ -148,6 +148,14 @@ def test_pair_waits_for_network_and_installs_requested_keys(env, access) -> None
     assert r.stdout.splitlines()[-1] == "paired 192.0.2.10 ssh-ed25519 HOSTKEY"
 
 
+def test_pair_ops_needs_the_ops_key_on_the_node(env) -> None:
+    (Path(env["MCP_CREATE_LIB"]) / "mcp-ops.pub").unlink()  # installed without the commands permission
+    r = run(env, ssh="pair 100 ops")
+    assert r.returncode == 2 and "commands permission is off" in r.stderr
+    assert "install-guest.sh" not in calls(env)
+    assert run(env, ssh="pair 100 read").returncode == 0
+
+
 def test_pair_reports_install_failure(env) -> None:
     env["INSTALL_FAILS"] = "1"
     r = run(env, ssh="pair 100 ops")

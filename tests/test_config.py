@@ -27,6 +27,7 @@ def test_example_config_loads(tmp_path: Path) -> None:
     assert cfg.telegram_approvers == frozenset({123456789})
     assert cfg.nodes == {} and cfg.ssh_node_key is None  # node maintenance is off unless configured
 
+    assert cfg.permissions == config.PERMISSIONS  # an installation from before the choice keeps everything
     assert cfg.create is None  # and so is LXC creation
 
     text = uncomment(text, "nodes")
@@ -44,6 +45,20 @@ def test_example_config_loads(tmp_path: Path) -> None:
     path.write_text(text)
     cfg = config.load(path)
     assert (cfg.ha_url, cfg.ha_token, cfg.ha_vmid) == ("http://192.0.2.30:8123", "ha-secret", 101)
+
+
+def test_permissions_can_be_narrowed_but_not_invented(tmp_path: Path) -> None:
+    text = EXAMPLE.read_text().replace("/etc/mcp-proxmox-secure/secrets", str(tmp_path))
+    text = text.replace('# claude-code = "<sha256 hex>"', f'claude-code = "{"a" * 64}"')
+    for name in ("pve-read-token", "pve-ops-token", "telegram-bot-token"):
+        (tmp_path / name).write_text("secret\n")
+    path = tmp_path / "config.toml"
+    for granted, want in (("[]", frozenset()), ('["power"]', frozenset({"power"}))):
+        path.write_text(f"{text}\n[permissions]\ngranted = {granted}\n")
+        assert config.load(path).permissions == want
+    path.write_text(f'{text}\n[permissions]\ngranted = ["root"]\n')
+    with pytest.raises(ValueError, match="unknown root"):
+        config.load(path)
 
 
 def test_clients_are_required(tmp_path: Path) -> None:

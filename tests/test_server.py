@@ -496,6 +496,7 @@ async def test_mcp_update_approval_and_version(ops, tmp_path, monkeypatch) -> No
             "version": __version__,
             "updater_installed": False,
             "update_result": None,
+            "permissions": ops.permissions,
         }
         assert (await client.call_tool("mcp_update", args)).is_error
         updater.touch()

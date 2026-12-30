@@ -36,6 +36,11 @@ approval_ttl_minutes = 15
 [snapshots]
 retention_days = 3           # automatic "mcpauto-*" snapshots older than this are deleted
 
+# What this server may do after approval; it only exposes the matching tools. Without this section, all of them.
+# Hiding a permission here does not revoke it: use the installer (--reconfigure permissions), which does both.
+# [permissions]
+# granted = ["power", "snapshots", "config", "replication", "ha-rules", "cluster-shutdown", "commands"]
+
 # Optional node maintenance (installer option --node-maintenance yes): a root key on every node,
 # pinned there to /usr/local/sbin/mcp-node-ops. Without this section the node tools are unavailable.
 # [nodes]
