@@ -72,7 +72,12 @@ out=$(VMID=$3 guest "${9}")  # qm guest exec <vmid> --timeout 600 -- bash -c <sc
 perl -MJSON::PP -e 'print encode_json({exitcode=>0, "out-data"=>$ARGV[0]})' "$out"
 """,
     # nodo2 over the cluster SSH: run the quoted command locally
-    "ssh": 'shift 6; echo "ssh $*" >>"$LOG"; eval "$*"',
+    "ssh": r"""echo "$*" >>"$STATE/ssh-args"
+if [[ -f $STATE/no-ssh ]]; then echo "Host key verification failed." >&2; exit 255; fi
+while [[ $1 != -- ]]; do shift; done
+shift; echo "ssh $*" >>"$LOG"
+eval "$*"
+""",
     "whiptail": "exit 1",
     "pveam": r"""echo "pveam $*" >>"$LOG"
 [[ $1 == available ]] && echo "system debian-13-standard_13.1-2_amd64.tar.zst amd64"; :""",
@@ -657,6 +662,20 @@ def test_node_maintenance_is_opt_in_and_can_be_removed(env, tmp_path):
     assert keys.read_text() == "ssh-rsa AAAAother root@nodo2\n"
     assert not (out / "ssh/mcp-node").exists()  # so a line left in an unreachable node opens nothing
     assert "nodes" not in tomllib.loads((out / "config.toml").read_text())
+
+
+def test_nodes_are_checked_with_their_published_host_key_before_any_change(env, tmp_path):
+    known = tmp_path / "nodes/nodo2/ssh_known_hosts"
+    known.parent.mkdir(parents=True)
+    known.write_text("nodo2 ssh-ed25519 AAAAnode\n")
+    (tmp_path / "no-ssh").touch()
+    env = {**env, "PVE_NODES_DIR": str(tmp_path / "nodes")}
+    r = run(env, tmp_path / "cfg", "--guests", "none", "--permissions", "grow-storage")
+    assert r.returncode != 0 and "no root SSH from nodo1 to nodo2" in r.stderr and "pvecm updatecerts" in r.stderr
+    args = (tmp_path / "ssh-args").read_text()
+    assert f"HostKeyAlias=nodo2 -o UserKnownHostsFile={known} -o GlobalKnownHostsFile=none root@" in args
+    log = Path(env["LOG"]).read_text() if Path(env["LOG"]).exists() else ""
+    assert "role add" not in log and "acl modify" not in log
 
 
 def test_growing_storage_shares_the_node_script_with_maintenance(env, tmp_path):
