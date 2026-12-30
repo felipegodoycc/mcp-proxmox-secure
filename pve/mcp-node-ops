@@ -1,15 +1,22 @@
 #!/bin/bash
 # shellcheck disable=SC2016  # perl code is single-quoted on purpose
-# Node maintenance dispatcher. The MCP server's root key on the Proxmox nodes is pinned to it:
-#   command="/usr/local/sbin/mcp-node-ops",restrict,from="<server IP>" ssh-ed25519 ... mcp-node
-# so that key can do exactly this and nothing else:
+# Node dispatcher. The MCP server's root key on the Proxmox nodes is pinned to it:
+#   command="/usr/local/sbin/mcp-node-ops maintenance storage",restrict,from="<server IP>" ssh-ed25519 ... mcp-node
+# Its arguments there are what the user granted: "maintenance" (node-maintenance), "storage" (grow-storage), or
+# both. So that key can do exactly this and nothing else.
+# With maintenance:
 #   status                     state of the last maintenance cycle on this node, and its log
 #   start <yes|no> [SID...]    one cycle in the background: HA maintenance mode on, wait until the HA
 #                              services have left (the SIDs listed may stay, e.g. ct:100 pinned here),
 #                              apt dist-upgrade, reboot if a newer kernel was installed and the first
 #                              argument is yes, maintenance mode off.
 # It refuses to start unless the cluster is quorate, every node is online and no node is already in
-# maintenance: one node at a time, so the worst a stolen key does is take down one node.
+# maintenance: one node at a time, so the worst a stolen key does with it is take down one node.
+# With storage:
+#   pool-status <pool>         one JSON line: sizes of the pool, its LVM volume and the volume group
+#   pool-grow <pool> <GiB> <UUID of the LVM volume> <its current size in bytes>
+#                              lvextend + zpool online -e. Only grows, and only an ONLINE pool whose single device
+#                              is a linear LVM volume, leaving a reserve in the volume group. Not reversible.
 set -uo pipefail
 set -f # words from SSH are never globbed
 
@@ -110,12 +117,92 @@ status() {
 	tail -n 40 "$MLOG" 2>/dev/null || echo "(no log yet)"
 }
 
+GIB=$((1024 ** 3))
+gib() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1024 ^ 3 }'; }
+
+# pool_info <pool>: sets health dev lv vg uuid lv_size vg_size vg_free extent reserve pool_size pool_free, or refuses
+pool_info() {
+	local pool=$1 lines real path layout size v l u
+	[[ $pool =~ ^[A-Za-z][A-Za-z0-9_.:-]{0,63}$ ]] || die "invalid pool name"
+	read -r health pool_size pool_free < <(zpool list -Hp -o health,size,free "$pool" 2>/dev/null) || die "no ZFS pool $pool on $node"
+	[[ $health == ONLINE ]] || die "pool $pool is $health, not ONLINE: fix it before growing it"
+	# one line for the pool, then one per vdev or device (mirrors, logs, cache and spares included)
+	mapfile -t lines < <(zpool list -vHP "$pool" 2>/dev/null | tail -n +2 | awk '{print $1}')
+	[[ ${#lines[@]} == 1 && ${lines[0]} == /dev/* ]] || die "pool $pool is not on one single device: ${lines[*]}"
+	dev=${lines[0]} lv='' vg=''
+	real=$(readlink -f "$dev")
+	while IFS='|' read -r path v l u layout size; do
+		[[ -n $path && $(readlink -f "$path") == "$real" ]] || continue
+		[[ $layout == linear ]] || die "the volume of pool $pool is $layout, only linear LVM volumes are supported"
+		vg=$v lv=$l uuid=$u lv_size=$size
+	done < <(lvs --noheadings --units b --nosuffix --separator '|' -o lv_path,vg_name,lv_name,lv_uuid,lv_layout,lv_size | sed 's/^ *//')
+	[[ -n $lv ]] || die "the device of pool $pool ($dev) is not an LVM volume"
+	read -r vg_size vg_free extent < <(vgs --noheadings --units b --nosuffix -o vg_size,vg_free,vg_extent_size "$vg")
+	[[ $lv_size =~ ^[0-9]+$ && $vg_size =~ ^[0-9]+$ && $vg_free =~ ^[0-9]+$ && $extent =~ ^[1-9][0-9]*$ && $pool_size =~ ^[0-9]+$ && $pool_free =~ ^[0-9]+$ ]] ||
+		die "cannot read the sizes of pool $pool"
+	reserve=$((vg_size / 20 > GIB ? vg_size / 20 : GIB)) # for thin pool metadata, snapshots and emergencies
+}
+
+pool_status() {
+	pool_info "$1"
+	printf '{"pool":"%s","pool_size":%s,"pool_free":%s,"vg":"%s","lv":"%s","lv_uuid":"%s","lv_size":%s,"vg_size":%s,"vg_free":%s,"reserve":%s}\n' \
+		"$1" "$pool_size" "$pool_free" "$vg" "$lv" "$uuid" "$lv_size" "$vg_size" "$vg_free" "$reserve"
+}
+
+volume_size() { lvs --noheadings --units b --nosuffix -o lv_size "$vg/$lv" | tr -d ' '; }
+
+pool_grow() { # pool_grow <pool> <GiB> <expected volume UUID> <expected volume size>
+	local pool=$1 add id=$3 expect=$4 target before after now finish
+	[[ $2 =~ ^[1-9][0-9]{0,5}$ ]] || die "invalid size: whole GiB, 1 or more"
+	[[ $expect =~ ^[1-9][0-9]{0,18}$ ]] || die "invalid expected size"
+	add=$(($2 * GIB))
+	# one at a time on this node: two that each fit could together take the reserve
+	mkdir -p "$STATE_DIR" && exec 9>"$STATE_DIR/storage.lock"
+	flock -w 30 9 || die "another pool is being grown on $node; try again later"
+	pool_info "$pool"
+	[[ $uuid == "$id" ]] || die "pool $pool is on another volume ($vg/$lv) than when this was requested. Nothing was done"
+	[[ $lv_size == "$expect" ]] || die "the volume $vg/$lv changed size since the request: it is $(gib "$lv_size"). Nothing was done"
+	((add % extent == 0)) || die "$vg hands out space in blocks of $(gib "$extent"): ask for a multiple of that. Nothing was done"
+	((vg_free - add >= reserve)) ||
+		die "not enough unassigned space in $vg: $(gib "$vg_free") free, and $(gib "$reserve") must remain. Nothing was done"
+	target=$((lv_size + add)) before=$pool_size
+	logger -t mcp-node-ops "pool-grow $pool: $vg/$lv from $lv_size to $target bytes" || true
+	# an absolute size: lvextend refuses anything that is not larger than the current one
+	now="the volume $vg/$lv ALREADY GREW to $(gib "$target"): do not request it again"
+	finish="To finish it, as root on $node: zpool online -e $pool $dev"
+	if ! lvextend -L "${target}b" "$vg/$lv" 2>&1; then
+		# LVM may record the new size and then fail to activate it
+		[[ $(volume_size) == "$lv_size" ]] || die "lvextend failed, but $now. Check it first: lvs $vg/$lv. $finish"
+		die "lvextend failed; the volume and the pool did not change"
+	fi
+	zpool online -e "$pool" "$dev" 2>&1 || die "zpool online failed, but $now. $finish"
+	for _ in 1 2 3 4 5; do
+		after=$(zpool list -Hp -o size "$pool")
+		[[ $after =~ ^[0-9]+$ ]] && ((after > before)) && break
+		sleep 1
+	done
+	[[ $after =~ ^[0-9]+$ && $after -gt $before ]] ||
+		die "pool $pool still reports $(gib "$before"), but $now. ZFS adds space in fixed blocks, so a small step may not show; see EXPANDSZ in zpool list -v $pool. $finish"
+	vg_free=$(vgs --noheadings --units b --nosuffix -o vg_free "$vg" | tr -d ' ')
+	echo "volume $vg/$lv: $(gib "$lv_size") -> $(gib "$(volume_size)")"
+	echo "pool $pool: $(gib "$before") -> $(gib "$after") ($(zpool list -H -o health "$pool"))"
+	echo "volume group $vg: $(gib "$vg_free") unassigned"
+}
+
 if [[ -n ${SSH_ORIGINAL_COMMAND+x} ]]; then
+	groups=" ${*:-maintenance} " # key lines from before grow-storage have no arguments
 	# shellcheck disable=SC2086 # split into words on purpose; globbing is off
 	set -- $SSH_ORIGINAL_COMMAND
 	for w in "$@"; do [[ $w =~ ^[A-Za-z0-9_.:-]{1,64}$ ]] || die "invalid word"; done
 	case ${1:-} in
+	status | start) [[ $groups == *" maintenance "* ]] || die "the node-maintenance permission is off" ;;
+	pool-status | pool-grow) [[ $groups == *" storage "* ]] || die "the grow-storage permission is off" ;;
+	*) die "unknown verb (allowed: status, start, pool-status, pool-grow)" ;;
+	esac
+	case $1 in
 	status) status ;;
+	pool-status) [[ $# == 2 ]] || die "usage: pool-status POOL"; pool_status "$2" ;;
+	pool-grow) [[ $# == 5 ]] || die "usage: pool-grow POOL GIB VOLUME_UUID CURRENT_BYTES"; pool_grow "${@:2}" ;;
 	start)
 		[[ ${2:-} == yes || ${2:-} == no ]] || die "usage: start yes|no [SID...]"
 		for s in "${@:3}"; do [[ $s =~ ^(ct|vm):[0-9]+$ ]] || die "invalid HA service id: $s"; done
@@ -125,7 +212,6 @@ if [[ -n ${SSH_ORIGINAL_COMMAND+x} ]]; then
 			{ state failed "could not start"; die "systemd-run failed"; }
 		echo "maintenance cycle started on $node; follow it with status"
 		;;
-	*) die "unknown verb (allowed: status, start)" ;;
 	esac
 	exit
 fi

@@ -10,6 +10,7 @@ from mcp import Client
 from mcp_proxmox_secure import approvals
 from mcp_proxmox_secure.pve import PVEError
 from mcp_proxmox_secure.server import BearerAuth, build, client_for
+from mcp_proxmox_secure.ssh import Result
 
 
 @pytest.mark.anyio
@@ -665,3 +666,73 @@ async def test_node_storage_joins_the_disk_layers_and_survives_a_broken_one(ops)
     assert data["zfs_details"][0]["children"][0]["name"] == "/dev/vg0/zfs"
     assert "ReadTimeout" in data["zfs_details"][1][0]["error"]
     assert ops.tg.asked == []
+
+
+UUID = "abcdef-0123-4567-89ab-cdef-0123-456789"
+GROW = {"node": "node1", "pool": "tank", "explanation": "Gives the pool more room", "reason": "tank is almost full"}
+
+
+def pool_status(**change) -> str:
+    g = 1024**3
+    sizes = {"pool_size": 99 * g, "pool_free": 9 * g, "lv_size": 100 * g, "vg_size": 400 * g, "vg_free": 60 * g}
+    return json.dumps({"pool": "tank", "vg": "vg0", "lv": "zfs", "lv_uuid": UUID, **sizes, "reserve": 20 * g, **change})
+
+
+@pytest.fixture
+def grow(ops):
+    ops.node_reply = Result(0, "WARNING: some LVM noise\n" + pool_status())
+    ops.grown = Result(0, "pool tank: 99.0 GiB -> 139.0 GiB (ONLINE)")
+    ops.calls = []
+
+    async def node(host, *words):
+        ops.calls.append((host, *words))
+        return ops.node_reply if words[0] == "pool-status" else ops.grown
+
+    ops.ssh.node = node
+    return ops
+
+
+@pytest.mark.anyio
+async def test_zfs_grow_shows_sizes_and_sends_what_was_approved(grow) -> None:
+    async with Client(build(grow)) as c:
+        r = await c.call_tool("node_zfs_grow", {**GROW, "add_gib": 40})
+        assert not r.is_error, r.content[0].text
+        summary = grow.tg.asked[-1].summary
+        for text in ("vg0/zfs: 100.0 GiB → 140.0 GiB", "99.0 GiB (9.0 GiB free) → up to 140.0 GiB",
+                     "60.0 GiB unassigned → 20.0 GiB", "NOT REVERSIBLE", "Snapshot first: no"):  # fmt: skip
+            assert text in summary, text
+        assert grow.calls == [("192.0.2.50", "pool-status", "tank")]  # nothing changed before approval
+        a = grow.tg.asked[-1]
+        await grow.decide(a.id, True, "telegram:7")
+        assert grow.calls[1:] == [("192.0.2.50", "pool-grow", "tank", "40", UUID, str(100 * 1024**3))]
+        a = grow.store.get(a.id)
+        assert a.status == approvals.DONE and "139.0 GiB" in a.result
+
+        for reply, hint in ((Result(2, "changed size"), "changed size"), (Result(124, "timed out"), "It may have run")):
+            await c.call_tool("node_zfs_grow", {**GROW, "add_gib": 1})
+            grow.grown = reply
+            await grow.decide(grow.tg.asked[-1].id, True, "telegram:7")
+            a = grow.store.get(grow.tg.asked[-1].id)
+            assert a.status == approvals.FAILED and hint in a.result
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("change", "reply", "error"),
+    [
+        ({"add_gib": 41}, None, "at most 40 GiB"),
+        ({"add_gib": 0}, None, "add_gib"),
+        ({"add_gib": -5}, None, "add_gib"),
+        ({"pool": "tank;id"}, None, "pool"),
+        ({"node": "node2"}, None, "not set up"),
+        ({}, Result(2, "mcp-node-ops: pool tank is DEGRADED, not ONLINE"), "DEGRADED"),
+        ({}, Result(0, "no json"), "unexpected answer"),
+        ({}, Result(0, ""), "unexpected answer"),
+    ],
+)
+async def test_zfs_grow_refuses(grow, change, reply, error) -> None:
+    grow.node_reply = reply or grow.node_reply
+    async with Client(build(grow)) as c:
+        r = await c.call_tool("node_zfs_grow", {**GROW, "add_gib": 1, **change})
+    assert r.is_error and error in r.content[0].text, r.content[0].text
+    assert grow.tg.asked == []

@@ -39,6 +39,10 @@ def test_example_config_loads(tmp_path: Path) -> None:
     path.write_text(uncomment(text, "create"))
     create = config.load(path).create
     assert create is not None and create.storage == "local-zfs" and create.hosts == {"node1": "192.0.2.10"}
+    assert cfg.grow_hosts == {}  # growing storage too
+    path.write_text(uncomment(text, "grow"))
+    grow = config.load(path)
+    assert grow.grow_hosts == {"node1": "192.0.2.10"} and grow.ssh_node_key == "/etc/mcp-proxmox-secure/ssh/mcp-node"
     assert cfg.pair_hosts == {} and cfg.ssh_pair_key is None  # pairing existing containers too
     path.write_text(uncomment(text, "pair"))
     assert config.load(path).pair_hosts == {"node1": "192.0.2.10"}

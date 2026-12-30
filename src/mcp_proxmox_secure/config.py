@@ -14,7 +14,7 @@ def _secret(path: str) -> str:
     return value
 
 
-# node maintenance, LXC creation, pairing guests and Home Assistant are permissions too, granted by their own sections
+# node maintenance, growing storage, LXC creation, pairing and Home Assistant: permissions granted by their own sections
 PERMISSIONS = frozenset({"power", "snapshots", "config", "replication", "ha-rules", "cluster-shutdown", "commands"})
 
 
@@ -67,6 +67,7 @@ class Config:
     # node maintenance (optional): root key pinned to mcp-node-ops on every node, node name -> SSH address
     ssh_node_key: str | None = None
     nodes: dict[str, str] = field(default_factory=dict)
+    grow_hosts: dict[str, str] = field(default_factory=dict)  # growing ZFS pools (optional), with the same key
     create: Create | None = None  # LXC creation (optional)
     # pairing existing containers (optional): the same root key as LXC creation, node name -> SSH address
     ssh_pair_key: str | None = None
@@ -98,7 +99,7 @@ def load(path: str | Path) -> Config:
     permissions = frozenset(raw.get("permissions", {}).get("granted", PERMISSIONS))
     if unknown := permissions - PERMISSIONS:
         raise ValueError(f"[permissions] granted: unknown {', '.join(sorted(unknown))}")
-    nodes, pair = raw.get("nodes", {}), raw.get("pair", {})
+    nodes, grow, pair = raw.get("nodes", {}), raw.get("grow", {}), raw.get("pair", {})
     hass = raw.get("homeassistant", {})
     approvers = frozenset(int(i) for i in tg["approver_ids"])
     if not approvers:
@@ -128,8 +129,9 @@ def load(path: str | Path) -> Config:
         snapshot_retention_days=int(raw.get("snapshots", {}).get("retention_days", 3)),
         guests=guests,
         permissions=permissions,
-        ssh_node_key=nodes.get("ssh_key"),
+        ssh_node_key=nodes.get("ssh_key") or grow.get("ssh_key"),
         nodes=dict(nodes.get("hosts", {})) if nodes.get("ssh_key") else {},
+        grow_hosts=dict(grow.get("hosts", {})) if grow.get("ssh_key") else {},
         create=Create(**raw["create"]) if "create" in raw else None,
         ssh_pair_key=pair.get("ssh_key"),
         pair_hosts=dict(pair.get("hosts", {})) if pair.get("ssh_key") else {},

@@ -48,6 +48,13 @@ retention_days = 3           # automatic "mcpauto-*" snapshots older than this a
 # [nodes.hosts]
 # node1 = "192.0.2.10"
 
+# Optional growing of ZFS pools that sit on an LVM volume (permission grow-storage): the same key and script as
+# [nodes]; the node enforces what was granted through the key's forced command.
+# [grow]
+# ssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-node"
+# [grow.hosts]
+# node1 = "192.0.2.10"
+
 # Optional LXC creation (installer option --create-lxc yes): the only storages and bridge new containers may
 # use, and a root key on every node, pinned there to /usr/local/sbin/mcp-create-ops.
 # [create]

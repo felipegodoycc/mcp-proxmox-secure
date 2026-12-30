@@ -9,6 +9,7 @@ Levels:
                take a snapshot first. mcp_update reinstalls and restarts this server.
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
+               Also there, and optional: grow a ZFS pool that sits on an LVM volume.
   3 cluster  - planned power-off of the whole cluster: stop every HA resource (saving
                its state), shut down all nodes; restore the saved HA states after power-on.
   lxc_*      - optional: download a template, create an unprivileged LXC in the pool
@@ -16,7 +17,7 @@ Levels:
                lxc_pair take any other unprivileged LXC too.
   ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
                list of actions after approval with a snapshot of its VM first.
-Nothing here deletes guests, disks or storage, or changes firewall,
+Nothing here deletes or shrinks guests, disks or storage, or changes firewall,
 permissions or cluster networking.
 """
 
@@ -109,6 +110,7 @@ TOOL_PERMISSION = {
     "guest_run_command": "commands",
     "node_maintenance_status": "node-maintenance",
     "node_upgrade": "node-maintenance",
+    "node_zfs_grow": "grow-storage",
 }
 
 # The same for queued actions, by kind: one requested before a permission was taken away must not run after.
@@ -124,6 +126,7 @@ KIND_PERMISSION = {
     "cluster_ha_restore": "cluster-shutdown",
     "ssh": "commands",
     "node_upgrade": "node-maintenance",
+    "pool_grow": "grow-storage",
     "lxc_template_download": "create-lxc",
     "lxc_create": "create-lxc",
 }  # lxc_pair: see Ops.pair_host
@@ -147,6 +150,10 @@ them. Tell the user, who can change them with the installer; do not work around 
 def h(value: Any) -> str:
     """Escape for Telegram HTML: model-, guest- and command-supplied text must not become markup."""
     return html.escape(str(value), quote=False)
+
+
+def gib(size: int) -> str:
+    return f"{size / 1024**3:.1f} GiB"
 
 
 def who(approver: str) -> str:
@@ -388,9 +395,9 @@ class Ops:
             raise ToolError(f"node {node} is not set up for maintenance (installer option --node-maintenance yes)")
         return self.cfg.nodes[node]
 
-    async def node_cmd(self, node: str, *words: str) -> tuple[int, str]:
+    async def node_cmd(self, node: str, *words: str, host: str | None = None) -> tuple[int, str]:
         try:
-            res = await self.ssh.node(self.node_host(node), *words)
+            res = await self.ssh.node(host or self.node_host(node), *words)
         except ValueError as e:
             raise ToolError(str(e)) from e
         return res.exit_code, redact(res.output)
@@ -447,6 +454,7 @@ class Ops:
         return {
             **granted,
             "node-maintenance": bool(self.cfg.nodes),
+            "grow-storage": bool(self.cfg.grow_hosts),
             "create-lxc": self.cfg.create is not None,
             "pair-guests": bool(self.cfg.pair_hosts),
         }
@@ -552,6 +560,14 @@ class Ops:
             self._watchers.add(task)
             task.add_done_callback(self._watchers.discard)
             return out
+        if a.kind == "pool_grow":
+            p = a.params
+            # the node checks everything again, and refuses if the volume or its size is not what was approved
+            words = ("pool-grow", p["pool"], str(p["add_gib"]), p["lv_uuid"], str(p["lv_size"]))
+            code, out = await self.node_cmd(p["node"], *words, host=self.cfg.grow_hosts[p["node"]])
+            if code in (124, 255):
+                out += "\nIt may have run: check node_storage before anything else."
+            return out if code == 0 else f"FAILED: exit code {code}: {out}"
         if a.kind == "cluster_shutdown":
             return await self.shutdown_cluster(a)
         if a.kind == "cluster_ha_restore":
@@ -1440,6 +1456,52 @@ def build(ops: Ops) -> MCPServer:
         params = {"node": node, "reboot": reboot, "allow_stay": allow_stay}
         return await ops.request(ctx, "node_upgrade", 0, "node_upgrade", params, reason, what, target=f"node {node}",
                                  explanation=explanation)  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def node_zfs_grow(
+        ctx: Context,
+        node: Node,
+        pool: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$", description="ZFS pool name.")],
+        add_gib: Annotated[int, Field(ge=1, le=999_999, description="GiB to add to the current size.")],
+        explanation: Explanation,
+        reason: Reason,
+    ) -> str:
+        """Request more space for a ZFS pool that sits on an LVM volume, from its volume group's unassigned space.
+
+        Needs human approval. NOT reversible: a pool cannot shrink. Only for a healthy (ONLINE) pool whose
+        single device is a linear LVM volume; a reserve (5% of the volume group, at least 1 GiB) always
+        stays unassigned. See node_storage first.
+        """
+        host = ops.cfg.grow_hosts.get(node)
+        if host is None:
+            raise ToolError(f"node {node} is not set up for growing storage; re-run the installer")
+        code, out = await ops.node_cmd(node, "pool-status", pool, host=host)
+        if code != 0:
+            raise ToolError(f"node {node}: {out.strip()}")
+        try:
+            s = json.loads(out.strip().splitlines()[-1])  # LVM may print warnings before it
+            volume, lv_uuid = f"{s['vg']}/{s['lv']}", str(s["lv_uuid"])
+            pool_size, pool_free, lv_size = int(s["pool_size"]), int(s["pool_free"]), int(s["lv_size"])
+            vg_free, reserve = int(s["vg_free"]), int(s["reserve"])
+        except (ValueError, LookupError, TypeError, AttributeError) as e:
+            raise ToolError(f"unexpected answer from mcp-node-ops on {node}") from e
+        add = add_gib * 1024**3
+        if vg_free - add < reserve:
+            most = max(0, (vg_free - reserve) // 1024**3)
+            raise ToolError(
+                f"{s['vg']} has {gib(vg_free)} unassigned and {gib(reserve)} must remain: at most {most} GiB"
+            )
+        what = "\n".join([
+            f"grow ZFS pool {pool} by {add_gib} GiB",
+            f"LVM volume {volume}: {gib(lv_size)} → {gib(lv_size + add)}",
+            f"Pool: {gib(pool_size)} ({gib(pool_free)} free) → up to {gib(lv_size + add)}, the whole volume",
+            f"Volume group {s['vg']}: {gib(vg_free)} unassigned → {gib(vg_free - add)}",
+        ])  # fmt: skip
+        fixed = "⚠️ NOT REVERSIBLE: a ZFS pool cannot shrink, so this space does not go back to the volume group."
+        fixed += " Runs lvextend and zpool online -e on the node; the pool stays online and no data moves."
+        params = {"node": node, "pool": pool, "add_gib": add_gib, "lv_uuid": lv_uuid, "lv_size": lv_size}
+        return await ops.request(ctx, "node_zfs_grow", 0, "pool_grow", params, reason, what, target=f"node {node}",
+                                 explanation=explanation, fixed=fixed)  # fmt: skip
 
     @mcp.tool(annotations=READ)
     async def action_status(ctx: Context, action_id: Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]) -> str:
