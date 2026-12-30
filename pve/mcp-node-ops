@@ -158,6 +158,7 @@ pool_grow() { # pool_grow <pool> <GiB> <expected volume UUID> <expected volume s
 	add=$(($2 * GIB))
 	# one at a time on this node: two that each fit could together take the reserve
 	mkdir -p "$STATE_DIR" && exec 9>"$STATE_DIR/storage.lock"
+	export LVM_SUPPRESS_FD_WARNINGS=1 # LVM would complain about inheriting the lock
 	flock -w 30 9 || die "another pool is being grown on $node; try again later"
 	pool_info "$pool"
 	[[ $uuid == "$id" ]] || die "pool $pool is on another volume ($vg/$lv) than when this was requested. Nothing was done"

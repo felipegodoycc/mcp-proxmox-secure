@@ -31,6 +31,7 @@ echo "  ${LV_PATH:-/dev/vg/data}|vg|data|$uuid|${LAYOUT:-linear}|$(cat "$STATE/l
 free=$((32 * GIB - $(cat "$STATE/lv")))
 if [[ $* == *vg_size,* ]]; then echo "  $((40 * GIB)) $free ${EXTENT:-4194304}"; else echo "  $free"; fi""",
     "lvextend": """
+[[ -n $LVM_SUPPRESS_FD_WARNINGS ]] || echo "File descriptor 9 leaked on lvextend invocation." >&2
 [[ $FAIL != lvextend ]] || exit 1
 echo "${2%b}" > "$STATE/lv"
 [[ $FAIL != resume ]]""",
@@ -104,6 +105,7 @@ def test_grow(env, add):
     assert f"volume vg/data: 20.0 GiB -> {20 + add}.0 GiB" in r.stdout
     assert f"pool tank: 19.0 GiB -> {19 + add}.0 GiB (ONLINE)" in r.stdout
     assert f"volume group vg: {12 - add}.0 GiB unassigned" in r.stdout
+    assert "leaked" not in r.stdout + r.stderr
 
 
 def test_replay(env):
