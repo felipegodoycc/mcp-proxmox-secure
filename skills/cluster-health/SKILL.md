@@ -1,6 +1,6 @@
 ---
 name: cluster-health
-description: Check the health of the Proxmox cluster itself through mcp-proxmox-secure (quorum, nodes, HA, replication, storage, recent task failures, node updates) and plan node maintenance one node at a time.
+description: Check the health of the Proxmox cluster itself through mcp-proxmox-secure (quorum, nodes, HA, replication, storage, recent task failures, node updates), plan node maintenance one node at a time, and grow a ZFS pool that sits on LVM.
 ---
 
 # Cluster health
@@ -16,6 +16,15 @@ Read-only unless the user asks for maintenance. Report findings ranked by impact
 5. `recent_tasks` with errors: failed backups, migrations, starts. `task_log` for the details.
 6. `node_updates` per node: pending updates on the hypervisors.
 7. `node_journal` when a node shows problems.
+
+## Growing a ZFS pool
+
+Only when `node_zfs_grow` exists, and the user wants more space in a pool that sits on an LVM volume.
+
+1. `node_storage`: the pool is ONLINE, its device is an LVM volume and the volume group has unassigned space.
+2. Tell the user it cannot be undone: a pool never shrinks, and that space is lost to LVM (thin pools, other volumes). Agree on the size; do not take everything by default. Deleting what is not needed may be enough.
+3. `node_zfs_grow`. If it fails saying the volume already grew, do not request it again: give the user the command from the result.
+4. `node_storage` again: the pool shows the new size and is ONLINE.
 
 ## Node maintenance
 

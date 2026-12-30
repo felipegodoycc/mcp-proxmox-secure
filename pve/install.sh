@@ -56,7 +56,8 @@ Options:
                              what the MCP may do after your approval; it only exposes the matching tools (default:
                              explained and asked on the first run, then kept). Comma-separated, from:
                              power, snapshots, config, replication, ha-rules, cluster-shutdown, commands,
-                             node-maintenance, create-lxc, pair-guests. What you leave out is revoked
+                             node-maintenance, grow-storage, create-lxc, pair-guests. What you leave
+                             out is revoked
   --reconfigure telegram|permissions
                              ask those settings again, showing the current ones
   --node-maintenance yes|no  the node-maintenance permission alone: upgrade Proxmox nodes, one at a time, after
@@ -150,7 +151,7 @@ case $reconfigure in
 permissions) [[ -t 0 || -n $permissions ]] || die "--reconfigure permissions needs a terminal: use --permissions LIST" ;;
 *) die "--reconfigure accepts: telegram, permissions" ;;
 esac
-all_permissions=power,snapshots,config,replication,ha-rules,cluster-shutdown,commands,node-maintenance,create-lxc,pair-guests
+all_permissions=power,snapshots,config,replication,ha-rules,cluster-shutdown,commands,node-maintenance,grow-storage,create-lxc,pair-guests
 one="(${all_permissions//,/|})"
 permissions=${permissions// /}
 [[ -z $permissions || $permissions =~ ^(all|none|$one(,$one)*)$ ]] || die "--permissions must be all, none, or a list from: $all_permissions"
@@ -466,6 +467,7 @@ cur_permissions() { # what the current configuration has; before this choice exi
 			die "cannot read [permissions] in $out/config.toml: it must hold granted = [...]"
 	fi
 	! grep -q '^\[nodes\]$' "$out/config.toml" 2>/dev/null || cur+=,node-maintenance
+	! grep -q '^\[grow\]$' "$out/config.toml" 2>/dev/null || cur+=,grow-storage
 	! grep -q '^\[create\]$' "$out/config.toml" 2>/dev/null || cur+=,create-lxc
 	! grep -q '^\[pair\]$' "$out/config.toml" 2>/dev/null || cur+=,pair-guests
 	echo "${cur#,}"
@@ -498,6 +500,9 @@ of what you grant. "Risk" is what someone who took over the server could do with
                     Needs an SSH key that is root in those guests. Risk: root in all of them.
   node-maintenance  Upgrade the Proxmox nodes, one at a time.
                     Needs a root SSH key on every node, pinned to one script. Risk: upgrade and reboot nodes.
+  grow-storage      Grow a ZFS pool that sits on an LVM volume, from the unassigned space of its volume group.
+                    Needs the same root SSH key and script as node-maintenance. NOT reversible: a pool cannot
+                    shrink. Risk: give ZFS all of that space but a 5% reserve.
   create-lxc        Create unprivileged containers and pair them.
                     Needs VM.Allocate on its own pool, space on one storage, one bridge, and a root SSH key on
                     every node, pinned to one script. Risk: fill that storage; root in the containers it created.
@@ -520,7 +525,7 @@ valid node_maint '^(yes|no)$' "yes or no" "Node maintenance (yes/no)"
 valid create_lxc '^(yes|no)$' "yes or no" "LXC creation (yes/no)"
 granted=()
 for p in ${all_permissions//,/ }; do
-	[[ $p == @(node-maintenance|create-lxc|pair-guests) ]] || ! has "$p" || granted+=("$p")
+	[[ $p == @(node-maintenance|grow-storage|create-lxc|pair-guests) ]] || ! has "$p" || granted+=("$p")
 done
 MCP_PERMISSIONS=$(IFS=, && echo "${granted[*]}")
 export MCP_PERMISSIONS
@@ -589,34 +594,39 @@ known_host() {
 	echo "$1 $2" >>"$out/ssh/known_hosts.new" && mv "$out/ssh/known_hosts.new" "$out/ssh/known_hosts"
 }
 
-# ---- node maintenance (opt-in): a root key on the nodes that can only run mcp-node-ops ----
+# ---- node maintenance and growing storage (opt-in): a root key on the nodes that can only run mcp-node-ops ----
 root=${MCP_NODE_ROOT:-} # tests install into a scratch directory
-if [[ $node_maint == yes ]]; then
+node_ops=()
+[[ $node_maint == no ]] || node_ops+=(maintenance)
+! has grow-storage || node_ops+=(storage)
+if ((${#node_ops[@]})); then
 	[[ -f $out/ssh/mcp-node ]] || ssh-keygen -q -t ed25519 -N '' -C mcp-node -f "$out/ssh/mcp-node"
-	key_line="command=\"/usr/local/sbin/mcp-node-ops\",restrict,from=\"$mcp_ip\" $(cat "$out/ssh/mcp-node.pub")"
+	key_line="command=\"/usr/local/sbin/mcp-node-ops ${node_ops[*]}\",restrict,from=\"$mcp_ip\" $(cat "$out/ssh/mcp-node.pub")"
 fi
 for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do
 	# drop an earlier line first (with sed --follow-symlinks: on PVE it may be the cluster-wide file in /etc/pve/priv)
 	setup="touch $root/root/.ssh/authorized_keys && sed -i --follow-symlinks '/ mcp-node\$/d' $root/root/.ssh/authorized_keys"
-	if [[ $node_maint == yes ]]; then
+	if ((${#node_ops[@]})); then
 		say "node $n: installing mcp-node-ops"
 		setup+=" && echo '$(base64 -w0 "$repo/pve/mcp-node-ops")' | base64 -d >$root/usr/local/sbin/mcp-node-ops"
 		setup+=" && chmod 0755 $root/usr/local/sbin/mcp-node-ops"
-		setup+=" && echo '$(base64 -w0 "$repo/pve/mcp-node-resume.service")' | base64 -d >$root/etc/systemd/system/mcp-node-resume.service"
-		setup+=" && systemctl daemon-reload && systemctl enable mcp-node-resume.service >/dev/null 2>&1"
+		if [[ $node_maint == yes ]]; then
+			setup+=" && echo '$(base64 -w0 "$repo/pve/mcp-node-resume.service")' | base64 -d >$root/etc/systemd/system/mcp-node-resume.service"
+			setup+=" && systemctl daemon-reload && systemctl enable mcp-node-resume.service >/dev/null 2>&1"
+		fi
 		setup+=" && echo '$key_line' >>$root/root/.ssh/authorized_keys"
-		on_node "$n" bash -c "$setup" || die "could not set up node maintenance on $n"
+		on_node "$n" bash -c "$setup" || die "could not set up mcp-node-ops on $n"
 		hostkey=$(on_node "$n" cat "$root/etc/ssh/ssh_host_ed25519_key.pub" | awk '{print $1, $2}')
 		[[ -n $hostkey ]] || die "could not read the SSH host key of node $n"
 		known_host "${node_ip[$n]}" "$hostkey"
-	elif grep -q '^\[nodes\]' "$out/config.toml" 2>/dev/null; then
+	elif grep -qE '^\[(nodes|grow)\]' "$out/config.toml" 2>/dev/null; then
 		say "node $n: removing the mcp-node key"
 		on_node "$n" bash -c "$setup" || echo "   could not remove it from $n: delete the line ending in mcp-node in /root/.ssh/authorized_keys" >&2
 	fi
 done
 
 # like mcp-ops: without its private half, a line left in a node that could not be reached is of no use
-[[ $node_maint == yes ]] || rm -f "$out/ssh/mcp-node" "$out/ssh/mcp-node.pub"
+((${#node_ops[@]})) || rm -f "$out/ssh/mcp-node" "$out/ssh/mcp-node.pub"
 
 # ---- LXC creation and pairing: a root key on the nodes that can only run mcp-create-ops ----
 create_ops=()
@@ -696,7 +706,7 @@ if [[ -f $config ]]; then
 	sed -i '/^# --- guests (generated by install.sh) ---$/,$d' "$config"
 	perl -0777 -pi -e 's/^\[permissions\]\n(?:\s*#.*\n|\s*\n)*granted\s*=\s*\[[^\]]*\].*\n?//m' "$config" # one written by hand: it was read above and is generated below
 	# the same for the other generated sections: twice in the file is invalid TOML, and the server would not start
-	perl -0777 -pi -e 's/^\[(?:nodes|create|pair)(?:\.hosts)?\][^\n]*\n(?:(?:\s*#.*\n|\s*\n)*[^\S\n]*[\w"-]+\s*=.*\n)*//mg' "$config"
+	perl -0777 -pi -e 's/^\[(?:nodes|grow|create|pair)(?:\.hosts)?\][^\n]*\n(?:(?:\s*#.*\n|\s*\n)*[^\S\n]*[\w"-]+\s*=.*\n)*//mg' "$config"
 else
 	# every node's API, this node first: the server moves on to the next one if a node is down
 	urls="\"https://${node_ip[$local_node]}:8006\""
@@ -747,6 +757,11 @@ fi
 	printf '[permissions]\ngranted = [%s]\n\n' "$([[ -z ${granted[*]} ]] || printf '"%s"\n' "${granted[@]}" | paste -sd,)"
 	if [[ $node_maint == yes ]]; then
 		printf '[nodes]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-node"\n\n[nodes.hosts]\n'
+		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
+		echo
+	fi
+	if has grow-storage; then
+		printf '[grow]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-node"\n\n[grow.hosts]\n'
 		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
 		echo
 	fi
@@ -892,6 +907,7 @@ if [[ $server == lxc ]]; then
 fi
 say "server URL: $base"
 [[ $node_maint == no ]] || granted+=(node-maintenance)
+! has grow-storage || granted+=(grow-storage)
 [[ $create_lxc == no ]] || granted+=(create-lxc)
 ! has pair-guests || granted+=(pair-guests)
 say "permissions: $( ((${#granted[@]})) && echo "${granted[*]}" || echo "none (read only)")"

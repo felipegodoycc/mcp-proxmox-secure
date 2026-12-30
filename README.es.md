@@ -53,6 +53,7 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
 | 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
+| 3, almacenamiento del nodo (opcional) | `node_zfs_grow` | Telegram, no reversible; ver [Ampliar un pool ZFS](#ampliar-un-pool-zfs-opcional) |
 | Crear LXC (opcional) | `lxc_create_options` (lectura); `lxc_template_download`, `lxc_create`, `lxc_pair` | Telegram, salvo la lectura; ver [Crear contenedores LXC](#crear-contenedores-lxc-opcional) y [Parear contenedores existentes](#parear-contenedores-existentes-opcional) |
 | 3, cluster completo | `cluster_shutdown`, `cluster_ha_restore` | Telegram; ver [Apagado planificado del cluster](#apagado-planificado-del-cluster) |
 | Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
@@ -64,7 +65,7 @@ su espacio sin asignar, thin pools de LVM y pools ZFS con tamaño, salud y dispo
 (`Sys.Audit`, que ya tiene). La API de Proxmox no lista los volúmenes lógicos LVM normales, así que la
 herramienta tampoco.
 
-A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; apagar todos los nodos solo existe para un apagado planificado del cluster completo; otros servicios del host quedan fuera.
+A propósito no hay herramientas para borrar ni reducir guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; apagar todos los nodos solo existe para un apagado planificado del cluster completo; otros servicios del host quedan fuera.
 
 La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo (contraseñas, tokens, llaves, credenciales en URLs). Leer un archivo de configuración con credenciales requiere `guest_run_command`, o sea, tu aprobación.
 
@@ -103,7 +104,7 @@ La configuración vive en el LXC, no en los nodos. Ejecuta el instalador de nuev
 ### Por qué un LXC con HA
 
 - **Sobrevive a la caída de un nodo.** Si cae el nodo del LXC, HA lo arranca en otro nodo desde la última copia replicada de su disco. El servidor conoce la API de todos los nodos y pasa al siguiente cuando uno no responde, y llega a los guests por SSH a su propia IP, así que nada en él depende de un nodo en particular.
-- **Los hipervisores quedan limpios.** Los nodos no reciben software extra ni guardan secretos del MCP. El LXC no tiene root sobre los nodos salvo que actives el [mantenimiento de nodos](#mantenimiento-de-nodos-opcional), la [creación de LXC](#crear-contenedores-lxc-opcional) o el [pareo de contenedores existentes](#parear-contenedores-existentes-opcional), con llaves amarradas a un script cada una: si no, el pareo, que necesita root, se hace solo desde el nodo donde ejecutas el instalador.
+- **Los hipervisores quedan limpios.** Los nodos no reciben software extra ni guardan secretos del MCP. El LXC no tiene root sobre los nodos salvo que actives el [mantenimiento de nodos](#mantenimiento-de-nodos-opcional), la [ampliación de pools ZFS](#ampliar-un-pool-zfs-opcional), la [creación de LXC](#crear-contenedores-lxc-opcional) o el [pareo de contenedores existentes](#parear-contenedores-existentes-opcional), con llaves amarradas a un script cada una: si no, el pareo, que necesita root, se hace solo desde el nodo donde ejecutas el instalador.
 - **Un fallo en el servidor queda dentro de un contenedor.** Un LXC sin privilegios es una barrera más entre un atacante y el cluster.
 
 ### Límites
@@ -143,10 +144,11 @@ diste, así que el asistente no ve las demás. La lectura siempre está activa.
 | `cluster-shutdown` | Apagado planificado del cluster completo | `Sys.PowerMgmt` en `/nodes`, `Sys.Console` en `/` | `cluster_shutdown`, `cluster_ha_restore` |
 | `commands` | Reiniciar servicios, actualizar paquetes y ejecutar comandos dentro de los guests que marques | Llave SSH, root en esos guests | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command` |
 | `node-maintenance` | Actualizar los nodos; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) | Llave SSH root en los nodos, un script | `node_upgrade`, `node_maintenance_status` |
+| `grow-storage` | Ampliar un pool ZFS que está sobre un volumen LVM; ver [Ampliar un pool ZFS](#ampliar-un-pool-zfs-opcional) | La misma llave SSH y script que `node-maintenance` | `node_zfs_grow` |
 | `create-lxc` | Crear contenedores; ver [Crear contenedores LXC](#crear-contenedores-lxc-opcional) | Cuatro roles, cada uno en una ruta, y una llave SSH root en los nodos, un script | `lxc_*` |
 | `pair-guests` | Parear contenedores que ya existen; ver [Parear contenedores existentes](#parear-contenedores-existentes-opcional) | La misma llave SSH y script que `create-lxc` | `lxc_pair` |
 
-Los tres últimos vienen apagados. Home Assistant es una opción aparte (`--homeassistant`).
+Los cuatro últimos vienen apagados. Home Assistant es una opción aparte (`--homeassistant`).
 
 > [!WARNING]
 > Sin `snapshots`, los comandos aprobados y los cambios en Home Assistant se ejecutan sin forma automática de
@@ -228,10 +230,46 @@ El servidor sigue el ciclo hasta tres horas y avisa en Telegram cómo terminó.
 
 Cómo: una cuarta llave SSH, `mcp-node`, va al `authorized_keys` de root en cada nodo, amarrada con
 `command="/usr/local/sbin/mcp-node-ops",restrict,from="<IP del servidor>"`. Ese dispatcher acepta solo
-`status` y `start`; no da shell. Aun así es una llave root en tus hipervisores guardada en el servidor:
+`status` y `start` con este permiso; no da shell. Aun así es una llave root en tus hipervisores guardada en el servidor:
 quien tome el servidor puede, sin Telegram, actualizar y reiniciar un nodo a la vez. Déjalo apagado si
 eso no es aceptable. Ejecuta el instalador de nuevo con `--node-maintenance no` para quitar la llave de
 los nodos.
+
+## Ampliar un pool ZFS (opcional)
+
+Algunos nodos tienen su pool ZFS sobre un volumen LVM, con espacio sin asignar en el grupo de volúmenes. Con el
+permiso `grow-storage`, `node_zfs_grow(node, pool, add_gib)` le da al pool parte de ese espacio tras aprobación en
+Telegram: en el nodo, `lvextend` y luego `zpool online -e`. La API de Proxmox no lo ofrece. El pool sigue en
+línea y no se mueven datos. ZFS toma el volumen completo, incluido lo que una ampliación anterior dejó sin usar.
+
+> [!WARNING]
+> **No se puede deshacer.** Un pool ZFS no se puede reducir, así que el espacio no vuelve al grupo de volúmenes.
+> El mensaje de aprobación lo dice, con los tamaños del volumen, del pool y del espacio sin asignar, antes y
+> después.
+
+El nodo comprueba todo esto al pedirlo y otra vez tras tu aprobación; si algo no se cumple, no cambia nada:
+
+- el pool está `ONLINE` y su único dispositivo es un volumen LVM lineal (sin espejos, dispositivos de log o caché
+  aparte, particiones ni volúmenes thin o en stripe);
+- el pool sigue sobre el mismo volumen (por su UUID de LVM) y con el tamaño que mostró el mensaje, así que una
+  aprobación no puede ampliar otro volumen ni el mismo dos veces;
+- queda sin asignar el 5% del grupo de volúmenes, y al menos 1 GiB. En cada nodo se amplía un pool a la vez.
+
+Solo amplía: no hay forma de pedir un tamaño menor. Si `lvextend` funciona y ZFS no toma el espacio, la acción
+falla, avisa que el volumen ya creció y da el comando para terminar a mano. ZFS suma espacio en bloques fijos, así
+que agregar muy poco a un pool grande puede no notarse.
+
+**Qué cuesta.** Usa la llave `mcp-node` descrita arriba. Su comando forzado pasa a ser `mcp-node-ops storage` (o
+`maintenance storage`), y el script del nodo hace cumplir cuál de los dos diste: este permiso por sí solo no puede
+actualizar ni reiniciar un nodo. Quien tome el servidor podría, sin Telegram, darle a ZFS todo el espacio sin
+asignar menos la reserva. No se pierden datos, pero ese espacio no puede volver a LVM.
+
+Viene apagado. Para activarlo, ejecuta de nuevo el instalador y agrega `grow-storage` a la lista que muestra:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- \
+  --server lxc --guests none --reconfigure permissions
+```
 
 ## Crear contenedores LXC (opcional)
 

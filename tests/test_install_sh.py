@@ -638,7 +638,9 @@ def test_node_maintenance_is_opt_in_and_can_be_removed(env, tmp_path):
     lines = keys.read_text().splitlines()
     assert lines[0] == "ssh-rsa AAAAother root@nodo2"  # other keys untouched
     assert len(lines) == 2  # both nodes share the file here: one line, not two
-    assert lines[1].startswith('command="/usr/local/sbin/mcp-node-ops",restrict,from="192.0.2.70" ssh-ed25519 ')
+    assert lines[1].startswith(
+        'command="/usr/local/sbin/mcp-node-ops maintenance",restrict,from="192.0.2.70" ssh-ed25519 '
+    )
     assert os.access(root / "usr/local/sbin/mcp-node-ops", os.X_OK)
     assert "systemctl enable mcp-node-resume.service" in Path(env["LOG"]).read_text()
     cfg = tomllib.loads((out / "config.toml").read_text())
@@ -655,6 +657,35 @@ def test_node_maintenance_is_opt_in_and_can_be_removed(env, tmp_path):
     assert keys.read_text() == "ssh-rsa AAAAother root@nodo2\n"
     assert not (out / "ssh/mcp-node").exists()  # so a line left in an unreachable node opens nothing
     assert "nodes" not in tomllib.loads((out / "config.toml").read_text())
+
+
+def test_growing_storage_shares_the_node_script_with_maintenance(env, tmp_path):
+    root = tmp_path / "noderoot"
+    for d in ("root/.ssh", "usr/local/sbin", "etc/systemd/system", "etc/ssh"):
+        (root / d).mkdir(parents=True)
+    (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAnode root@node\n")
+    (tmp_path / "bin/systemctl").write_text('#!/bin/bash\necho "systemctl $*" >>"$LOG"\n')
+    (tmp_path / "bin/systemctl").chmod(0o755)
+    env = {**env, "MCP_NODE_ROOT": str(root)}
+    out, keys = tmp_path / "cfg", root / "root/.ssh/authorized_keys"
+
+    def sections():
+        return {"nodes", "grow"} & set(tomllib.loads((out / "config.toml").read_text()))
+
+    r = run(env, out, "--guests", "none", "--permissions", "power,grow-storage")
+    assert r.returncode == 0, r.stderr
+    assert "permissions: power grow-storage" in r.stdout and granted(out) == ["power"] and sections() == {"grow"}
+    assert keys.read_text().startswith('command="/usr/local/sbin/mcp-node-ops storage",restrict,from="192.0.2.70" ')
+    assert "systemctl" not in Path(env["LOG"]).read_text()  # the boot service is only for maintenance
+    assert "192.0.2.50 ssh-ed25519 AAAAnode" in (out / "ssh/known_hosts").read_text()
+
+    assert run(env, out, "--guests", "none", "--node-maintenance", "yes").returncode == 0  # keeps grow-storage
+    assert keys.read_text().startswith('command="/usr/local/sbin/mcp-node-ops maintenance storage",')
+    assert len(keys.read_text().splitlines()) == 1 and sections() == {"nodes", "grow"}
+    assert run(env, out, "--guests", "none", "--node-maintenance", "no").returncode == 0
+    assert keys.read_text().startswith('command="/usr/local/sbin/mcp-node-ops storage",') and sections() == {"grow"}
+    assert run(env, out, "--guests", "none", "--permissions", "power").returncode == 0
+    assert keys.read_text() == "" and sections() == set()
 
 
 def test_lxc_creation_is_opt_in_kept_and_removable(env, tmp_path):
@@ -859,7 +890,7 @@ def test_reconfigure_permissions_explains_and_asks(env, tmp_path):
     os.close(slave)
     assert r.returncode == 0, r.stderr
     assert "'power,rooot' is not valid" in r.stderr and granted(out) == ["power", "commands"]
-    for name in [*LEGACY, "node-maintenance", "create-lxc", "pair-guests"]:
+    for name in [*LEGACY, "node-maintenance", "grow-storage", "create-lxc", "pair-guests"]:
         assert f"\n  {name} " in r.stdout, name
 
 

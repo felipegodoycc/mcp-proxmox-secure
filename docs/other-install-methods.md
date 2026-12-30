@@ -47,7 +47,7 @@ git clone https://github.com/felipegodoycc/mcp-proxmox-secure && cd mcp-proxmox-
 docker compose up -d --build
 ```
 
-With node maintenance, LXC creation or pairing of existing containers on, do the same for `ssh/mcp-node` and `ssh/mcp-create`.
+With node maintenance, growing storage, LXC creation or pairing of existing containers on, do the same for `ssh/mcp-node` and `ssh/mcp-create`.
 
 State and the audit log live in named volumes.
 

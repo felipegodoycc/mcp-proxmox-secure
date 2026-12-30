@@ -63,7 +63,7 @@ class SSH:
     async def node(self, host: str, *words: str) -> Result:
         """A verb of mcp-node-ops on a Proxmox node; the node's authorized_keys forces that command."""
         if self._node_key is None:
-            raise ValueError("node maintenance is not configured ([nodes] ssh_key)")
+            raise ValueError("no node key is configured ([nodes] or [grow] ssh_key)")
         for w in words:
             if not _WORD.match(w):
                 raise ValueError(f"refusing to send {w!r} to the node dispatcher")
