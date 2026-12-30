@@ -12,7 +12,7 @@ Read-only unless the user asks for maintenance. Report findings ranked by impact
 1. `cluster_status`: quorum, nodes online. Lost quorum or a node offline comes first.
 2. `list_guests`: guests stopped that should run, guests on an unexpected node after a failover.
 3. `replication_status`: failed jobs, last sync time, error text. A job failing with "No common base snapshot" usually means the guest was recreated while the job survived; check `storage_content` on the target node for an old volume before proposing to recreate the job (`replication_create`) or to run it (`replication_run`).
-4. `storage_content` on each storage that matters: unexpected volumes, orphaned disks of destroyed guests. Report; deleting is not something these tools do.
+4. `node_storage` per node: storages close to full, ZFS pools that are not ONLINE or have errors, unassigned space in LVM volume groups. Then `storage_content` on each storage that matters: unexpected volumes, orphaned disks of destroyed guests. Report; deleting is not something these tools do.
 5. `recent_tasks` with errors: failed backups, migrations, starts. `task_log` for the details.
 6. `node_updates` per node: pending updates on the hypervisors.
 7. `node_journal` when a node shows problems.

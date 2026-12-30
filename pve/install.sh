@@ -56,7 +56,7 @@ Options:
                              what the MCP may do after your approval; it only exposes the matching tools (default:
                              explained and asked on the first run, then kept). Comma-separated, from:
                              power, snapshots, config, replication, ha-rules, cluster-shutdown, commands,
-                             node-maintenance, create-lxc. What you leave out is revoked
+                             node-maintenance, create-lxc, pair-guests. What you leave out is revoked
   --reconfigure telegram|permissions
                              ask those settings again, showing the current ones
   --node-maintenance yes|no  the node-maintenance permission alone: upgrade Proxmox nodes, one at a time, after
@@ -150,7 +150,7 @@ case $reconfigure in
 permissions) [[ -t 0 || -n $permissions ]] || die "--reconfigure permissions needs a terminal: use --permissions LIST" ;;
 *) die "--reconfigure accepts: telegram, permissions" ;;
 esac
-all_permissions=power,snapshots,config,replication,ha-rules,cluster-shutdown,commands,node-maintenance,create-lxc
+all_permissions=power,snapshots,config,replication,ha-rules,cluster-shutdown,commands,node-maintenance,create-lxc,pair-guests
 one="(${all_permissions//,/|})"
 permissions=${permissions// /}
 [[ -z $permissions || $permissions =~ ^(all|none|$one(,$one)*)$ ]] || die "--permissions must be all, none, or a list from: $all_permissions"
@@ -467,6 +467,7 @@ cur_permissions() { # what the current configuration has; before this choice exi
 	fi
 	! grep -q '^\[nodes\]$' "$out/config.toml" 2>/dev/null || cur+=,node-maintenance
 	! grep -q '^\[create\]$' "$out/config.toml" 2>/dev/null || cur+=,create-lxc
+	! grep -q '^\[pair\]$' "$out/config.toml" 2>/dev/null || cur+=,pair-guests
 	echo "${cur#,}"
 }
 has() { [[ ,$permissions, == *,"$1",* ]]; }
@@ -500,6 +501,9 @@ of what you grant. "Risk" is what someone who took over the server could do with
   create-lxc        Create unprivileged containers and pair them.
                     Needs VM.Allocate on its own pool, space on one storage, one bridge, and a root SSH key on
                     every node, pinned to one script. Risk: fill that storage; root in the containers it created.
+  pair-guests       Pair containers that already exist (not only those it created), without this installer.
+                    Needs the same root SSH key and script as create-lxc. Risk: with commands, root in EVERY
+                    unprivileged container of the cluster; without it, their status and logs.
 
 EOF
 		ask "Permissions (all, none, or a comma-separated list)" permissions "$permissions"
@@ -508,7 +512,7 @@ EOF
 	fi
 fi
 case $permissions in all) permissions=$all_permissions ;; none) permissions='' ;; esac
-create_clean=$([[ $create_lxc != no && $(cur_permissions) != *create-lxc* ]] || echo 1) # asked to turn it off, or it was on
+create_clean=$([[ $create_lxc != no && $(cur_permissions) != *@(create-lxc|pair-guests)* ]] || echo 1) # asked to turn it off, or it was on
 # the single-permission flags win over the list
 [[ -n $node_maint ]] || node_maint=$(has node-maintenance && echo yes || echo no)
 [[ -n $create_lxc ]] || create_lxc=$(has create-lxc && echo yes || echo no)
@@ -516,7 +520,7 @@ valid node_maint '^(yes|no)$' "yes or no" "Node maintenance (yes/no)"
 valid create_lxc '^(yes|no)$' "yes or no" "LXC creation (yes/no)"
 granted=()
 for p in ${all_permissions//,/ }; do
-	[[ $p == node-maintenance || $p == create-lxc ]] || ! has "$p" || granted+=("$p")
+	[[ $p == @(node-maintenance|create-lxc|pair-guests) ]] || ! has "$p" || granted+=("$p")
 done
 MCP_PERMISSIONS=$(IFS=, && echo "${granted[*]}")
 export MCP_PERMISSIONS
@@ -611,23 +615,29 @@ for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do
 	fi
 done
 
-# ---- LXC creation: a root key on the nodes that can only run mcp-create-ops ----
-if [[ $create_lxc == yes ]]; then
+# like mcp-ops: without its private half, a line left in a node that could not be reached is of no use
+[[ $node_maint == yes ]] || rm -f "$out/ssh/mcp-node" "$out/ssh/mcp-node.pub"
+
+# ---- LXC creation and pairing: a root key on the nodes that can only run mcp-create-ops ----
+create_ops=()
+[[ $create_lxc == no ]] || create_ops+=(create)
+! has pair-guests || create_ops+=(pair)
+if ((${#create_ops[@]})); then
 	[[ -f $out/ssh/mcp-create ]] || ssh-keygen -q -t ed25519 -N '' -C mcp-create -f "$out/ssh/mcp-create"
 	stage=$(mktemp -d)
 	cp "$repo/pve/mcp-create-ops" "$repo"/guest/{install-guest.sh,mcp-guest-read,mcp-guest-ops} "$out/ssh/mcp-read.pub" "$stage"
 	if has commands; then cp "$out/ssh/mcp-ops.pub" "$stage"; fi
 	echo "$mcp_ip" >"$stage/from"
-	key_line="command=\"/usr/local/sbin/mcp-create-ops\",restrict,from=\"$mcp_ip\" $(cat "$out/ssh/mcp-create.pub")"
+	key_line="command=\"/usr/local/sbin/mcp-create-ops ${create_ops[*]}\",restrict,from=\"$mcp_ip\" $(cat "$out/ssh/mcp-create.pub")"
 fi
 lib=$root/usr/local/lib/mcp-create
 for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do
 	setup="touch $root/root/.ssh/authorized_keys && sed -i --follow-symlinks '/ mcp-create\$/d' $root/root/.ssh/authorized_keys"
-	if [[ $create_lxc == yes ]]; then
+	if ((${#create_ops[@]})); then
 		say "node $n: installing mcp-create-ops"
 		setup+=" && rm -rf $lib && mkdir -p $lib && tar -xz --no-same-owner -C $lib && chmod 0755 $lib"
 		setup+=" && install -m 0755 $lib/mcp-create-ops $root/usr/local/sbin/mcp-create-ops && echo '$key_line' >>$root/root/.ssh/authorized_keys"
-		tar -C "$stage" -cz . | on_node "$n" bash -c "$setup" || die "could not set up LXC creation on $n"
+		tar -C "$stage" -cz . | on_node "$n" bash -c "$setup" || die "could not set up mcp-create-ops on $n"
 		hostkey=$(on_node "$n" cat "$root/etc/ssh/ssh_host_ed25519_key.pub" | awk '{print $1, $2}')
 		[[ -n $hostkey ]] || die "could not read the SSH host key of node $n"
 		known_host "${node_ip[$n]}" "$hostkey"
@@ -637,7 +647,7 @@ for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do
 			echo "   could not remove it from $n: delete the line ending in mcp-create in /root/.ssh/authorized_keys" >&2
 	fi
 done
-[[ $create_lxc == no ]] || rm -rf "$stage"
+if ((${#create_ops[@]})); then rm -rf "$stage"; else rm -f "$out/ssh/mcp-create" "$out/ssh/mcp-create.pub"; fi
 
 # ---- guest side ----
 guest_script=$(
@@ -685,6 +695,8 @@ if [[ -f $config ]]; then
 	# keep everything the user edited; rewrite only the generated guest list
 	sed -i '/^# --- guests (generated by install.sh) ---$/,$d' "$config"
 	perl -0777 -pi -e 's/^\[permissions\]\n(?:\s*#.*\n|\s*\n)*granted\s*=\s*\[[^\]]*\].*\n?//m' "$config" # one written by hand: it was read above and is generated below
+	# the same for the other generated sections: twice in the file is invalid TOML, and the server would not start
+	perl -0777 -pi -e 's/^\[(?:nodes|create|pair)(?:\.hosts)?\][^\n]*\n(?:(?:\s*#.*\n|\s*\n)*[^\S\n]*[\w"-]+\s*=.*\n)*//mg' "$config"
 else
 	# every node's API, this node first: the server moves on to the next one if a node is down
 	urls="\"https://${node_ip[$local_node]}:8006\""
@@ -741,6 +753,11 @@ fi
 	if [[ $create_lxc == yes ]]; then
 		printf '[create]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-create"\n'
 		printf 'storage = "%s"\ntemplate_storage = "%s"\nbridge = "%s"\n\n[create.hosts]\n' "$create_storage" "$create_template_storage" "$create_bridge"
+		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
+		echo
+	fi
+	if has pair-guests; then
+		printf '[pair]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-create"\n\n[pair.hosts]\n'
 		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
 		echo
 	fi
@@ -876,6 +893,7 @@ fi
 say "server URL: $base"
 [[ $node_maint == no ]] || granted+=(node-maintenance)
 [[ $create_lxc == no ]] || granted+=(create-lxc)
+! has pair-guests || granted+=(pair-guests)
 say "permissions: $( ((${#granted[@]})) && echo "${granted[*]}" || echo "none (read only)")"
 echo "    change them with --guests none --reconfigure permissions, then reconnect your MCP clients"
 if [[ -n $client_token ]]; then

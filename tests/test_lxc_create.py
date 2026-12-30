@@ -1,5 +1,6 @@
 """lxc_* tools: what they ask Proxmox for, and what they refuse."""
 
+import dataclasses
 import json
 
 import pytest
@@ -37,9 +38,12 @@ def lxc(ops):
             ],
             "/nodes/node1/storage": [{"storage": "tank", "active": 1, "avail": 50 * 1024**3}],
             "/cluster/resources": [{"vmid": 107, "name": "n8n"}],
+            "/nodes/node1/lxc/120/config": {"unprivileged": 1},
+            "/nodes/node1/lxc/130/config": {},
         }[path]
 
     ops.pve.get = get
+    ops.cfg = dataclasses.replace(ops.cfg, pair_hosts={})  # LXC creation alone
     return ops
 
 
@@ -218,6 +222,40 @@ async def test_pair_without_the_commands_permission_is_read_only(lxc) -> None:
 
 @pytest.mark.anyio
 async def test_tools_are_absent_unless_configured(ops) -> None:
-    object.__setattr__(ops.cfg, "create", None)
-    async with Client(build(ops)) as c:
-        assert not [t.name for t in (await c.list_tools()).tools if t.name.startswith("lxc_")]
+    for pair_hosts, want in (({}, []), (ops.cfg.pair_hosts, ["lxc_pair"])):
+        ops.cfg = dataclasses.replace(ops.cfg, create=None, pair_hosts=pair_hosts)
+        async with Client(build(ops)) as c:
+            assert [t.name for t in (await c.list_tools()).tools if t.name.startswith("lxc_")] == want
+
+
+@pytest.mark.anyio
+async def test_pair_guests_takes_any_unprivileged_container(lxc) -> None:
+    lxc.cfg = dataclasses.replace(lxc.cfg, create=None, pair_hosts={"node1": "192.0.2.50"})
+    guest = {"type": "lxc", "node": "node1", "status": "running"}
+
+    async def get_guest(vmid):
+        return {"vmid": vmid, **guest}
+
+    lxc.pve.guest = get_guest
+    args = {"vmid": 120, "access": "read", **WHY}
+    async with Client(build(lxc)) as c:
+        for change in ({"type": "qemu"}, {"status": "stopped"}, {"node": "node2"}):
+            original = dict(guest)
+            guest.update(change)
+            assert (await c.call_tool("lxc_pair", args)).is_error, change
+            guest.update(original)
+        r = await c.call_tool("lxc_pair", {**args, "vmid": 130})
+        assert r.is_error and "privileged" in r.content[0].text
+        assert lxc.tg.asked == []
+
+        assert not (await c.call_tool("lxc_pair", args)).is_error
+        assert "NOT created by this server" in lxc.tg.asked[-1].summary
+        lxc.ssh.create_reply = Result(0, "paired 192.0.2.120 ssh-ed25519 " + "A" * 68)
+        assert (await approve(lxc)).status == approvals.DONE
+        assert lxc.ssh.create_calls == [("192.0.2.50", "pair", "120", "read")]
+
+        # the permission is taken away between the request and the approval
+        await c.call_tool("lxc_pair", args)
+        lxc.cfg = dataclasses.replace(lxc.cfg, pair_hosts={})
+        a = await approve(lxc)
+        assert a.status == approvals.FAILED and len(lxc.ssh.create_calls) == 1

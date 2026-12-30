@@ -22,12 +22,12 @@ esac""",
     "pct": r"""
 echo "pct $*" >>"$LOG"
 case "$1 $2" in
-"status 100") echo "status: $STATUS" ;;
+"status 100" | "status 103") echo "status: $STATUS" ;;
 "set 100") : ;;
-"exec 100")
+"exec 100" | "exec 103")
   case "$6" in
   "ip -o route get 192.0.2.1 "*)
-    [[ -z $DELAY || -f $STATE/slept ]] && echo 192.0.2.10 ;;
+    [[ -z $DELAY || -f $STATE/slept ]] && echo "${CT_IP:-192.0.2.10}" ;;
   *"/etc/os-release"*) [[ -z $UNSUPPORTED ]] ;;
   *"tar -xz"*) tar -tzf - >/dev/null ;;
   "/root/mcp-guest/install-guest.sh "*) echo "installing"; [[ -z $INSTALL_FAILS ]] ;;
@@ -63,9 +63,9 @@ def env(tmp_path: Path) -> dict[str, str]:
     }
 
 
-def run(env: dict[str, str], *, ssh: str) -> subprocess.CompletedProcess[str]:
+def run(env: dict[str, str], *granted: str, ssh: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(SCRIPT)], env=dict(env, SSH_ORIGINAL_COMMAND=ssh), capture_output=True, text=True
+        ["bash", str(SCRIPT), *granted], env=dict(env, SSH_ORIGINAL_COMMAND=ssh), capture_output=True, text=True
     )
 
 
@@ -96,6 +96,27 @@ def test_refuses_guests_outside_scope(env, vmid) -> None:
     r = run(env, ssh=f"pair {vmid} read")
     assert r.returncode == 2 and "pool mcp-created" in r.stderr
     assert "pct" not in calls(env)
+
+
+def test_pair_permission_reaches_containers_outside_the_pool(env) -> None:
+    for granted in (["pair"], ["create", "pair"]):
+        r = run(env, *granted, ssh="pair 103 read")
+        assert r.returncode == 0 and "paired 192.0.2.10" in r.stdout, r.stderr
+        r = run(env, *granted, ssh="keyctl 103")  # only pairing, never other changes
+        assert r.returncode == 2
+        assert run(env, *granted, ssh="").returncode == 2  # the granted words are never taken as a request
+    assert run(env, "create", ssh="pair 103 read").returncode == 2
+    assert "create-lxc permission is off" in run(env, "pair", ssh="keyctl 100").stderr
+    assert "pct set" not in calls(env)
+    r = run(dict(env, UNPRIVILEGED="0"), "pair", ssh="pair 103 read")
+    assert r.returncode == 2 and "is privileged" in r.stderr
+
+
+def test_pair_refuses_the_mcp_server_itself(env) -> None:
+    env["CT_IP"] = "192.0.2.1"
+    r = run(env, "pair", ssh="pair 103 ops")
+    assert r.returncode == 2 and "MCP server itself" in r.stderr
+    assert "install-guest.sh" not in calls(env)
 
 
 def test_refuses_privileged_container(env) -> None:

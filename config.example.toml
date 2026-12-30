@@ -58,6 +58,13 @@ retention_days = 3           # automatic "mcpauto-*" snapshots older than this a
 # [create.hosts]
 # node1 = "192.0.2.10"
 
+# Optional pairing of existing containers (permission pair-guests): lxc_pair takes any unprivileged LXC, not only
+# those lxc_create made. Same key and script as [create]; the node enforces it through the key's forced command.
+# [pair]
+# ssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-create"
+# [pair.hosts]
+# node1 = "192.0.2.10"
+
 # Optional Home Assistant OS (installer option --homeassistant URL): the REST API with a long-lived
 # access token of a dedicated user. vmid is the Home Assistant VM: it gets a snapshot before each change.
 # [homeassistant]

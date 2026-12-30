@@ -28,7 +28,7 @@ async def test_each_permission_hides_exactly_its_tools(ops) -> None:
 
 @pytest.mark.anyio
 async def test_every_changing_tool_belongs_to_a_permission(ops) -> None:
-    ops.cfg = dataclasses.replace(ops.cfg, permissions=frozenset(), nodes={}, create=None)
+    ops.cfg = dataclasses.replace(ops.cfg, permissions=frozenset(), nodes={}, create=None, pair_hosts={})
     async with Client(build(ops)) as c:
         left = [t.name for t in (await c.list_tools()).tools if not t.annotations.read_only_hint]
     assert left == ["mcp_update"]  # updates this server only; it needs no Proxmox privilege

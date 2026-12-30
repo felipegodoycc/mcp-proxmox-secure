@@ -653,6 +653,7 @@ def test_node_maintenance_is_opt_in_and_can_be_removed(env, tmp_path):
 
     assert run(env, out, "--guests", "none", "--node-maintenance", "no").returncode == 0
     assert keys.read_text() == "ssh-rsa AAAAother root@nodo2\n"
+    assert not (out / "ssh/mcp-node").exists()  # so a line left in an unreachable node opens nothing
     assert "nodes" not in tomllib.loads((out / "config.toml").read_text())
 
 
@@ -690,7 +691,9 @@ def test_lxc_creation_is_opt_in_kept_and_removable(env, tmp_path):
     assert "VM.Allocate" not in next(line for line in calls.splitlines() if "role add MCPOps" in line)
     lines = keys.read_text().splitlines()
     assert lines[0] == "ssh-rsa AAAAother root@nodo2" and len(lines) == 2
-    assert lines[1].startswith('command="/usr/local/sbin/mcp-create-ops",restrict,from="192.0.2.70" ssh-ed25519 ')
+    assert lines[1].startswith(
+        'command="/usr/local/sbin/mcp-create-ops create",restrict,from="192.0.2.70" ssh-ed25519 '
+    )
     assert os.access(root / "usr/local/sbin/mcp-create-ops", os.X_OK)
     lib = root / "usr/local/lib/mcp-create"
     assert (lib / "from").read_text() == "192.0.2.70\n"
@@ -722,6 +725,51 @@ def test_lxc_creation_is_opt_in_kept_and_removable(env, tmp_path):
     assert run(env, out, "--guests", "none", "--create-lxc", "no").returncode == 0
     assert keys.read_text() == ""
     assert "create" not in tomllib.loads((out / "config.toml").read_text())
+
+
+def test_pairing_existing_guests_shares_the_node_script_with_creation(env, tmp_path):
+    out, root = tmp_path / "cfg", tmp_path / "noderoot"
+    for d in ("root/.ssh", "usr/local/sbin", "usr/local/lib", "etc/ssh"):
+        (root / d).mkdir(parents=True)
+    (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAnode root@node\n")
+    keys = root / "root/.ssh/authorized_keys"
+    env = {**env, "MCP_NODE_ROOT": str(root)}
+    where = ["--create-storage", "tank", "--create-template-storage", "local", "--create-bridge", "vmbr0"]
+
+    def sections():
+        return {"create", "pair"} & set(tomllib.loads((out / "config.toml").read_text()))
+
+    r = run(env, out, "--guests", "none", "--permissions", "power,pair-guests")
+    assert r.returncode == 0, r.stderr
+    assert "permissions: power pair-guests" in r.stdout and granted(out) == ["power"] and sections() == {"pair"}
+    assert keys.read_text().startswith('command="/usr/local/sbin/mcp-create-ops pair",restrict,from="192.0.2.70" ')
+    assert not (root / "usr/local/lib/mcp-create/mcp-ops.pub").exists()  # no commands: read-only pairing
+    assert "MCPCreate" not in Path(env["LOG"]).read_text()  # no new privilege in the token
+
+    r = run(env, out, "--guests", "none", "--create-lxc", "yes", *where)  # keeps pair-guests
+    assert r.returncode == 0, r.stderr
+    assert (
+        keys.read_text().startswith('command="/usr/local/sbin/mcp-create-ops create pair",')
+        and len(keys.read_text().splitlines()) == 1
+    )
+    assert sections() == {"create", "pair"}
+
+    assert run(env, out, "--guests", "none", "--create-lxc", "no").returncode == 0
+    assert keys.read_text().startswith('command="/usr/local/sbin/mcp-create-ops pair",') and sections() == {"pair"}
+    assert run(env, out, "--guests", "none", "--permissions", "power").returncode == 0
+    assert keys.read_text() == "" and sections() == set()
+    assert not (root / "usr/local/sbin/mcp-create-ops").exists()
+    assert not (out / "ssh/mcp-create").exists()
+
+    # uncommented by hand above the generated part: kept as a choice, but not duplicated
+    config = out / "config.toml"
+    mine = '[pair]\nssh_key = "x"\n# my nodes\n[pair.hosts]\n# first\nnode1 = "192.0.2.10"\n\n'
+    config.write_text(mine + config.read_text())
+    assert run(env, out, "--guests", "none").returncode == 0
+    cfg = tomllib.loads(config.read_text())
+    assert set(cfg["pair"]["hosts"]) == {"nodo1", "nodo2"} and "# first" not in config.read_text()
+    assert cfg["server"] and run(env, out, "--guests", "none", "--permissions", "none").returncode == 0
+    assert sections() == set()
 
 
 def granted(out):
@@ -811,7 +859,7 @@ def test_reconfigure_permissions_explains_and_asks(env, tmp_path):
     os.close(slave)
     assert r.returncode == 0, r.stderr
     assert "'power,rooot' is not valid" in r.stderr and granted(out) == ["power", "commands"]
-    for name in [*LEGACY, "node-maintenance", "create-lxc"]:
+    for name in [*LEGACY, "node-maintenance", "create-lxc", "pair-guests"]:
         assert f"\n  {name} " in r.stdout, name
 
 

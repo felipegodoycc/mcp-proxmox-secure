@@ -12,7 +12,8 @@ Levels:
   3 cluster  - planned power-off of the whole cluster: stop every HA resource (saving
                its state), shut down all nodes; restore the saved HA states after power-on.
   lxc_*      - optional: download a template, create an unprivileged LXC in the pool
-               mcp-created and pair it, each after approval.
+               mcp-created and pair it, each after approval. A separate option lets
+               lxc_pair take any other unprivileged LXC too.
   ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
                list of actions after approval with a snapshot of its VM first.
 Nothing here deletes guests, disks or storage, or changes firewall,
@@ -39,6 +40,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
+import httpx
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
@@ -124,8 +126,7 @@ KIND_PERMISSION = {
     "node_upgrade": "node-maintenance",
     "lxc_template_download": "create-lxc",
     "lxc_create": "create-lxc",
-    "lxc_pair": "create-lxc",
-}
+}  # lxc_pair: see Ops.pair_host
 
 INSTRUCTIONS = """\
 Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
@@ -443,7 +444,30 @@ class Ops:
     @property
     def permissions(self) -> dict[str, bool]:
         granted = {p: p in self.cfg.permissions for p in sorted(PERMISSIONS)}
-        return {**granted, "node-maintenance": bool(self.cfg.nodes), "create-lxc": self.cfg.create is not None}
+        return {
+            **granted,
+            "node-maintenance": bool(self.cfg.nodes),
+            "create-lxc": self.cfg.create is not None,
+            "pair-guests": bool(self.cfg.pair_hosts),
+        }
+
+    @property
+    def create_hosts(self) -> dict[str, str]:
+        """Nodes with mcp-create-ops, for LXC creation, pairing or both."""
+        return {**(self.cfg.create.hosts if self.cfg.create else {}), **self.cfg.pair_hosts}
+
+    def pair_host(self, g: dict[str, Any]) -> str:
+        """Address of the node that can pair this guest: any LXC with pair-guests, else only those we created."""
+        if g["type"] != "lxc":
+            raise ToolError(f"{g['vmid']} is a VM; pair it with the installer (--add-guests)")
+        if not self.cfg.pair_hosts and (self.cfg.create is None or g.get("pool") != CREATE_POOL):
+            raise ToolError(
+                f"{g['vmid']} was not created by lxc_create and the pair-guests permission is off; "
+                "pair it with the installer (--add-guests)"
+            )
+        if g["node"] not in self.create_hosts:
+            raise ToolError(f"{g['node']} is not set up for pairing; re-run the installer")
+        return self.create_hosts[g["node"]]
 
     async def finished(self, upid: str) -> str:
         """Wait for a Proxmox task that must succeed."""
@@ -453,8 +477,7 @@ class Ops:
         return status
 
     async def create_cmd(self, node: str, *words: str) -> str:
-        assert self.cfg.create is not None
-        res = await self.ssh.create(self.cfg.create.hosts[node], *words)
+        res = await self.ssh.create(self.create_hosts[node], *words)
         if res.exit_code != 0:
             raise RuntimeError(f"mcp-create-ops on {node}: exit code {res.exit_code}: {redact(res.output).strip()}")
         return res.output
@@ -481,16 +504,16 @@ class Ops:
         return "\n".join(lines)
 
     async def pair_lxc(self, a: Action) -> str:
-        node = (await self.pve.guest(a.vmid))["node"]
-        out = await self.create_cmd(node, "pair", str(a.vmid), a.params["access"])
+        g = await self.pve.guest(a.vmid)
+        self.pair_host(g)  # the permission may have been taken away since the request
+        out = await self.create_cmd(g["node"], "pair", str(a.vmid), a.params["access"])
         m = re.fullmatch(r"paired (\S+) (ssh-ed25519 [A-Za-z0-9+/=]{20,200})", (out.strip().splitlines() or [""])[-1])
         if m is None:
             return f"FAILED: unexpected answer from mcp-create-ops: {redact(out)[-500:]}"
         host = str(ipaddress.ip_address(m[1]))
         # its address comes from inside the container: never let it take over another guest's
         taken = next((g.vmid for g in self.cfg.guests.values() if g.host == host and g.vmid != a.vmid), None)
-        nodes = self.cfg.create.hosts if self.cfg.create else {}
-        if taken is not None or host in nodes.values():
+        if taken is not None or host in self.create_hosts.values():
             return f"FAILED: {host} already belongs to {f'guest {taken}' if taken else 'a node'} in this server's list"
         self.set_paired(a.vmid, host, m[2])
         return f"paired {a.vmid} at {host} (access: {a.params['access']}); the guest_* tools work now"
@@ -835,6 +858,34 @@ def build(ops: Ops) -> MCPServer:
         rows = await api(ctx, "storage_content", content)
         keys = ("volid", "vmid", "content", "format", "size", "used", "ctime")
         return dump([{k: r.get(k) for k in keys if k in r} for r in sorted(rows, key=lambda r: r.get("volid", ""))])
+
+    @mcp.tool(annotations=READ)
+    async def node_storage(ctx: Context, node: Node) -> str:
+        """Storage of one node: usage per Proxmox storage, LVM volume groups with their unassigned space and disks,
+        LVM thin pools, and ZFS pools with size, health, errors and devices. Sizes are in bytes.
+
+        Proxmox does not list plain LVM logical volumes; a ZFS pool on one shows it as its device.
+        """
+
+        async def part(path: str) -> Any:
+            try:
+                return await pve.get(f"/nodes/{node}/disks/{path}")
+            except (PVEError, httpx.HTTPError) as e:  # one broken or slow disk layer must not hide the others
+                return [{"error": f"{type(e).__name__}: {e}"}]
+
+        storages = await api(ctx, "node_storage", pve.get(f"/nodes/{node}/storage"))
+        vgs, thin, pools = await asyncio.gather(part("lvm"), part("lvmthin"), part("zfs"))
+        details = await asyncio.gather(*(part(f"zfs/{quote(p['name'], safe='')}") for p in pools if "name" in p))
+        keys = ("storage", "type", "content", "active", "enabled", "shared", "total", "used", "avail")
+        return dump(
+            {
+                "storages": [{k: s[k] for k in keys if k in s} for s in storages],
+                "lvm_volume_groups": vgs.get("children", []) if isinstance(vgs, dict) else vgs,
+                "lvm_thin_pools": thin,
+                "zfs_pools": pools,
+                "zfs_details": details,
+            }
+        )
 
     @mcp.tool(annotations=READ)
     async def recent_tasks(
@@ -1404,6 +1455,8 @@ def build(ops: Ops) -> MCPServer:
             mcp.remove_tool(name)
     if ops.cfg.create is not None:
         lxc_tools(mcp, ops)
+    if ops.create_hosts:
+        pair_tool(mcp, ops)
     if ops.ha is not None:
         ha_tools(mcp, ops)
     return mcp
@@ -1555,6 +1608,10 @@ def lxc_tools(mcp: MCPServer, ops: Ops) -> None:
                                  target=f"new CT {vmid} · {hostname} · on {node}", code=json.dumps(shown, indent=1),
                                  explanation=explanation, fixed=fixed)  # fmt: skip
 
+
+def pair_tool(mcp: MCPServer, ops: Ops) -> None:
+    """Pair containers from here: those made by lxc_create or, with pair-guests, any unprivileged one."""
+
     @mcp.tool(annotations=IMPACT)
     async def lxc_pair(
         ctx: Context,
@@ -1565,26 +1622,31 @@ def lxc_tools(mcp: MCPServer, ops: Ops) -> None:
         explanation: Explanation,
         reason: Reason,
     ) -> str:
-        """Request pairing of a running container made by lxc_create, so the guest_* tools work inside it.
+        """Request pairing of a running unprivileged LXC, so the guest_* tools work inside it.
 
         Needs human approval. Debian or Ubuntu only. Run it again if the container's address changes.
-        Any other guest is paired with the installer, by a person.
+        Containers not made by lxc_create need the pair-guests permission (see mcp_version). VMs and
+        privileged containers are paired with the installer, by a person.
         """
         try:
-            g = await pve.guest(vmid)
+            g = await ops.pve.guest(vmid)
         except PVEError as e:
             raise ToolError(str(e)) from e
-        if g.get("pool") != CREATE_POOL or g["type"] != "lxc":
-            raise ToolError(f"{vmid} was not created by lxc_create; pair it with the installer (--add-guests)")
+        ops.pair_host(g)
         if vmid in ops.static_guests:
             raise ToolError(f"{vmid} was paired by the installer; use the installer to change it")
         if access == "ops" and "commands" not in ops.cfg.permissions:
             raise ToolError('the "commands" permission is off: only read access')
-        if g["node"] not in cfg.hosts:
-            raise ToolError(f"{g['node']} is not set up for LXC creation; re-run the installer")
         if g.get("status") != "running":
             raise ToolError(f"{vmid} is not running; start it with guest_start first")
-        fixed = "Installs sudo and the SSH server if missing, and the MCP's locked-down user mcp-read (diagnostics)."
+        try:
+            config = await ops.pve.get(f"/nodes/{g['node']}/lxc/{vmid}/config")
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        if not config.get("unprivileged"):
+            raise ToolError(f"{vmid} is a privileged container; pair it with the installer (--add-guests)")
+        fixed = "" if g.get("pool") == CREATE_POOL else "This container was NOT created by this server. "
+        fixed += "Installs sudo and the SSH server if missing, and the MCP's locked-down user mcp-read (diagnostics)."
         if access == "ops":
             fixed += " Also mcp-ops: root in this container, which the server uses only after an approval."
         return await ops.request(ctx, "lxc_pair", vmid, "lxc_pair", {"access": access}, reason,
