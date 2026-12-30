@@ -16,7 +16,7 @@ Every request that touches the cluster follows the same six steps, in this order
 | 5. Verify | `verify-change` | Proof that the change worked, or a rollback |
 | 6. Report | this skill | A short summary for the user |
 
-Domain skills add the specifics: `update-guest`, `homeassistant-maintenance`, `cluster-health`.
+Domain skills add the specifics: `update-guest`, `homeassistant-maintenance`, `cluster-health`, `create-lxc`.
 
 A question ("why is X slow?", "what is pending?") ends after step 2 with an answer. Only go to step 3 when the user asked for a fix, or when you found something they should decide on, and then ask before you request anything.
 

@@ -53,6 +53,7 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | 1, low impact | `guest_start`, `guest_snapshot` | None, audited |
 | 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, snapshot first for commands |
 | 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
+| LXC creation (optional) | `lxc_create_options` (read); `lxc_template_download`, `lxc_create`, `lxc_pair` | Telegram, except the read; see [Creating LXC containers](#creating-lxc-containers-optional) |
 | 3, whole cluster | `cluster_shutdown`, `cluster_ha_restore` | Telegram; see [Planned cluster shutdown](#planned-cluster-shutdown) |
 | Home Assistant OS (optional) | `ha_status`, `ha_updates`, `ha_log` (read); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram for changes, snapshot of the VM first; see [Home Assistant OS](#home-assistant-os-optional) |
 
@@ -102,7 +103,7 @@ The configuration lives in the LXC, not on the nodes. Run the installer again, f
 ### Why an LXC with HA
 
 - **It survives a node failure.** If the LXC's node goes down, HA restarts it on another node, from the last replicated copy of its disk. The server talks to every node's API and moves on to the next one when a node does not answer, and it reaches guests over SSH by their own IP, so nothing in it is tied to one node.
-- **The hypervisors stay clean.** The nodes get no extra software and keep no MCP secrets. The LXC never gets root on the nodes: pairing, which needs root, happens once from the node you run the installer on.
+- **The hypervisors stay clean.** The nodes get no extra software and keep no MCP secrets. The LXC gets no root on the nodes unless you turn on [node maintenance](#node-maintenance-optional) or [LXC creation](#creating-lxc-containers-optional), each with a key pinned to one script: otherwise pairing, which needs root, happens only from the node you run the installer on.
 - **A bug in the server stays in a container.** An unprivileged LXC is one more wall between an attacker and the cluster.
 
 ### Limits
@@ -130,7 +131,7 @@ If an LXC with HA does not fit your setup, you can install the server on a Proxm
 `mcp@pve` gets two privilege-separated tokens that expire after 180 days:
 
 - `mcp@pve!read`: `Sys.Audit`, `Sys.Syslog`, `VM.Audit`, `VM.GuestAgent.Audit`, `Datastore.Audit`, `Pool.Audit` and `SDN.Audit` on `/`.
-- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` and the `VM.Config.*` privileges (CPU, memory, disk, network, options, hardware type, CD-ROM, cloud-init) and `VM.Replicate` on `/vms`, used only for approved `guest_configure`, `guest_resize_disk`, `replication_create` and `replication_run` requests, plus `Datastore.Audit` (read-only) on `/storage` for `storage_content`: Proxmox lists a guest's disks only to a token that also has `VM.Config.Disk` on it, so that read goes through this token. Every installer run brings these roles up to date. Proxmox still reserves host bind mounts, raw LXC keys, `args` and hook scripts to `root@pam`. The ops token also has `Sys.Console` on `/` without propagation, only for `cluster_ha_rule_set` and the HA resource states of `cluster_shutdown` and `cluster_ha_restore`, and `Sys.PowerMgmt` on `/nodes` (role `MCPPower`), only for `cluster_shutdown`.
+- `mcp@pve!ops`: `VM.PowerMgmt`, `VM.Snapshot`, `VM.Snapshot.Rollback` and the `VM.Config.*` privileges (CPU, memory, disk, network, options, hardware type, CD-ROM, cloud-init) and `VM.Replicate` on `/vms`, used only for approved `guest_configure`, `guest_resize_disk`, `replication_create` and `replication_run` requests, plus `Datastore.Audit` (read-only) on `/storage` for `storage_content`: Proxmox lists a guest's disks only to a token that also has `VM.Config.Disk` on it, so that read goes through this token. Every installer run brings these roles up to date. Proxmox still reserves host bind mounts, raw LXC keys, `args` and hook scripts to `root@pam`. The ops token also has `Sys.Console` on `/` without propagation, only for `cluster_ha_rule_set` and the HA resource states of `cluster_shutdown` and `cluster_ha_restore`, and `Sys.PowerMgmt` on `/nodes` (role `MCPPower`), only for `cluster_shutdown`. If you turn on [LXC creation](#creating-lxc-containers-optional) it gains four more roles, each on one path.
 
 Neither has `Sys.Modify`. `Sys.Console` does not propagate from `/`, so it does not reach a node shell (`/nodes/<node>`).
 
@@ -185,6 +186,68 @@ How: a fourth SSH key, `mcp-node`, goes into root's `authorized_keys` on every n
 someone who takes over the server can, without Telegram, put one node at a time through an upgrade
 and reboot. Leave it off if that is not acceptable. Run the installer again with
 `--node-maintenance no` to remove the key from the nodes.
+
+## Creating LXC containers (optional)
+
+With `--create-lxc yes` the installer lets the server create **unprivileged** LXC containers. It is off by
+default because it widens what the server holds; read the cost below first. It asks for the only storage
+for disks, the only storage for templates and the only bridge new containers may use
+(`--create-storage`, `--create-template-storage`, `--create-bridge`). Without it the `lxc_*` tools do not
+exist.
+
+| Tool | What it does |
+| --- | --- |
+| `lxc_create_options` | Read: next free VMID, templates downloaded and available on a node, free disk space, bridge |
+| `lxc_template_download` | After approval: the node downloads a system template from the Proxmox index, checksum verified |
+| `lxc_create` | After approval: creates the container (cores, memory, swap, disk, DHCP or static IPv4, time zone, onboot, nesting, keyctl) and starts it. Every parameter is in the message |
+| `lxc_pair` | After approval: installs the guest side, with `read` or `ops` access, so the `guest_*` tools work inside it |
+
+A Debian 13 container for Docker is `lxc_create` with `nesting` and `keyctl` on (Proxmox documents keyctl
+as required for Docker in an unprivileged container), then `lxc_pair` with `ops`.
+
+- **It never overwrites a VMID.** Proxmox refuses one in use unless `force` and `restore` are sent, and the
+  server never sends them.
+- **No password.** The container gets no root password: use the `guest_*` tools or `pct enter <vmid>`.
+- **No delete tool.** Remove an unwanted container by hand: `pct destroy <vmid> --purge`.
+- **DHCP.** Pairing stores the container's address: reserve it in your router, or run `lxc_pair` again if it
+  changes. Pairing is for Debian and Ubuntu, and may need internet access in the container to install `sudo`.
+- Bridges managed by SDN (VNets), VLAN tags and IPv6 are not supported.
+
+**What Proxmox requires.** [`POST /nodes/{node}/lxc`](https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/lxc)
+needs `VM.Allocate` on `/vms/{vmid}` or on a pool, `Datastore.AllocateSpace` on the storage and `SDN.Use` on
+the bridge; the template download needs `Datastore.AllocateTemplate`. `nesting` is allowed to a token on an
+unprivileged container; **`keyctl` and the other features are not: Proxmox reserves them to `root@pam`**, and an
+API token never counts as that, not even one of root's. Pairing needs `pct exec`, which has no API. So
+those two steps use another SSH key, `mcp-create`, in root's `authorized_keys` on every node, pinned with
+`command="/usr/local/sbin/mcp-create-ops",restrict,from="<server IP>"` to a script with two verbs, `keyctl`
+and `pair`.
+
+**What it costs.** The ops token gains, each on a single path:
+
+| Role | Privilege | Path |
+| --- | --- | --- |
+| `MCPCreateCT` | `VM.Allocate` | `/pool/mcp-created` |
+| `MCPCreateDisk` | `Datastore.AllocateSpace` | `/storage/<disks>` |
+| `MCPCreateTemplate` | `Datastore.AllocateTemplate` | `/storage/<templates>` |
+| `MCPCreateNet` | `SDN.Use` | `/sdn/zones/localnetwork/<bridge>` |
+
+`VM.Allocate` also allows destroying, which is why it is on a pool and not on `/vms`: the token can only
+destroy containers it created. The script also refuses any guest outside that pool, and the token cannot
+move one into it. Someone who takes over the server could, without Telegram, create containers until the
+storage is full, destroy the ones in the pool, upload or replace templates and ISOs on the template
+storage, and get root inside the containers of the pool. **Do not add other guests to the pool
+`mcp-created`**: that gives the server the power to destroy and enter them.
+
+**On an existing installation**, `mcp_update` is not enough, because it cannot change roles or nodes. Run
+the installer once more on a node, as root:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- \
+  --server lxc --guests none --create-lxc yes
+```
+
+Later runs keep the choice. `--create-lxc no` removes the privileges and the key; the containers, their
+pairing and the pool stay.
 
 ## Planned cluster shutdown
 
@@ -299,7 +362,7 @@ Use `https://` once HTTPS is on (see [HTTPS without exposing the server](#https-
 
 ### Plugin with skills (Claude Code, Codex)
 
-The repository is also a plugin. It bundles skills that give the agent a fixed way of working instead of improvising: `operating-workflow` (assess, investigate, propose, apply, verify, report), `assess-request`, `read-logs`, `debug-service`, `propose-change`, `apply-change`, `verify-change`, and the domain skills `update-guest`, `homeassistant-maintenance` and `cluster-health`. They are in [`skills/`](skills/).
+The repository is also a plugin. It bundles skills that give the agent a fixed way of working instead of improvising: `operating-workflow` (assess, investigate, propose, apply, verify, report), `assess-request`, `read-logs`, `debug-service`, `propose-change`, `apply-change`, `verify-change`, and the domain skills `update-guest`, `homeassistant-maintenance`, `cluster-health` and `create-lxc`. They are in [`skills/`](skills/).
 
 Claude Code: the plugin also connects the server, asking for its URL (with `/mcp`) and your token when you install it; the token is kept in your system keychain. If no dialog appears (installed from the shell, or an older VS Code extension), run `/plugin configure mcp-proxmox-secure@mcp-proxmox-secure` in a session. If you added the server by hand with `claude mcp add`, remove it first (`claude mcp remove proxmox -s user`) so it is not there twice.
 
@@ -377,7 +440,7 @@ Read [SECURITY.md](SECURITY.md) before you deploy. In short:
 uv sync
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
-shellcheck guest/* pve/*.sh   # pve/install.sh is tested with stubbed Proxmox commands in tests/
+shellcheck guest/* pve/*.sh pve/mcp-*-ops   # pve/install.sh is tested with stubbed Proxmox commands in tests/
 ```
 
 ## License
