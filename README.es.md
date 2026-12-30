@@ -49,15 +49,20 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 
 | Nivel | Herramientas | Aprobación |
 | --- | --- | --- |
-| 0, lectura | `mcp_version`, `cluster_status`, `list_guests`, `cluster_ha_rules`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_config`, `mcp_permissions`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `action_status` | No |
+| 0, lectura | `mcp_version`, `cluster_status`, `list_guests`, `cluster_ha_rules`, `replication_status`, `recent_tasks`, `task_log`, `node_journal`, `node_updates`, `guest_snapshots`, `guest_config`, `mcp_permissions`, `guest_services`, `guest_journal`, `guest_docker`, `guest_resources`, `guest_updates`, `guest_log`, `storage_content`, `node_storage`, `action_status` | No |
 | 1, bajo impacto | `guest_start`, `guest_snapshot` | No, queda auditado |
 | 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
-| Crear LXC (opcional) | `lxc_create_options` (lectura); `lxc_template_download`, `lxc_create`, `lxc_pair` | Telegram, salvo la lectura; ver [Crear contenedores LXC](#crear-contenedores-lxc-opcional) |
+| Crear LXC (opcional) | `lxc_create_options` (lectura); `lxc_template_download`, `lxc_create`, `lxc_pair` | Telegram, salvo la lectura; ver [Crear contenedores LXC](#crear-contenedores-lxc-opcional) y [Parear contenedores existentes](#parear-contenedores-existentes-opcional) |
 | 3, cluster completo | `cluster_shutdown`, `cluster_ha_restore` | Telegram; ver [Apagado planificado del cluster](#apagado-planificado-del-cluster) |
 | Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
 
 Cuáles existen depende de [los permisos que des](#elegir-permisos).
+
+`node_storage` muestra el almacenamiento de un nodo: uso de cada storage de Proxmox, grupos de volúmenes LVM con
+su espacio sin asignar, thin pools de LVM y pools ZFS con tamaño, salud y dispositivos. Usa el token de lectura
+(`Sys.Audit`, que ya tiene). La API de Proxmox no lista los volúmenes lógicos LVM normales, así que la
+herramienta tampoco.
 
 A propósito no hay herramientas para borrar guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; apagar todos los nodos solo existe para un apagado planificado del cluster completo; otros servicios del host quedan fuera.
 
@@ -98,7 +103,7 @@ La configuración vive en el LXC, no en los nodos. Ejecuta el instalador de nuev
 ### Por qué un LXC con HA
 
 - **Sobrevive a la caída de un nodo.** Si cae el nodo del LXC, HA lo arranca en otro nodo desde la última copia replicada de su disco. El servidor conoce la API de todos los nodos y pasa al siguiente cuando uno no responde, y llega a los guests por SSH a su propia IP, así que nada en él depende de un nodo en particular.
-- **Los hipervisores quedan limpios.** Los nodos no reciben software extra ni guardan secretos del MCP. El LXC no tiene root sobre los nodos salvo que actives el [mantenimiento de nodos](#mantenimiento-de-nodos-opcional) o la [creación de LXC](#crear-contenedores-lxc-opcional), cada uno con una llave amarrada a un script: si no, el pareo, que necesita root, se hace solo desde el nodo donde ejecutas el instalador.
+- **Los hipervisores quedan limpios.** Los nodos no reciben software extra ni guardan secretos del MCP. El LXC no tiene root sobre los nodos salvo que actives el [mantenimiento de nodos](#mantenimiento-de-nodos-opcional), la [creación de LXC](#crear-contenedores-lxc-opcional) o el [pareo de contenedores existentes](#parear-contenedores-existentes-opcional), con llaves amarradas a un script cada una: si no, el pareo, que necesita root, se hace solo desde el nodo donde ejecutas el instalador.
 - **Un fallo en el servidor queda dentro de un contenedor.** Un LXC sin privilegios es una barrera más entre un atacante y el cluster.
 
 ### Límites
@@ -139,8 +144,9 @@ diste, así que el asistente no ve las demás. La lectura siempre está activa.
 | `commands` | Reiniciar servicios, actualizar paquetes y ejecutar comandos dentro de los guests que marques | Llave SSH, root en esos guests | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command` |
 | `node-maintenance` | Actualizar los nodos; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) | Llave SSH root en los nodos, un script | `node_upgrade`, `node_maintenance_status` |
 | `create-lxc` | Crear contenedores; ver [Crear contenedores LXC](#crear-contenedores-lxc-opcional) | Cuatro roles, cada uno en una ruta, y una llave SSH root en los nodos, un script | `lxc_*` |
+| `pair-guests` | Parear contenedores que ya existen; ver [Parear contenedores existentes](#parear-contenedores-existentes-opcional) | La misma llave SSH y script que `create-lxc` | `lxc_pair` |
 
-Los dos últimos vienen apagados. Home Assistant es una opción aparte (`--homeassistant`).
+Los tres últimos vienen apagados. Home Assistant es una opción aparte (`--homeassistant`).
 
 > [!WARNING]
 > Sin `snapshots`, los comandos aprobados y los cambios en Home Assistant se ejecutan sin forma automática de
@@ -260,7 +266,7 @@ bridge; descargar plantillas pide `Datastore.AllocateTemplate`. Un token puede a
 contenedor sin privilegios; **`keyctl` y las demás features no: Proxmox las reserva a `root@pam`**, y un token de
 API nunca cuenta como tal, ni siquiera uno de root. El pareo necesita `pct exec`, que no existe en la API.
 Por eso esos dos pasos usan otra llave SSH, `mcp-create`, en el `authorized_keys` de root de cada nodo,
-amarrada con `command="/usr/local/sbin/mcp-create-ops",restrict,from="<IP del servidor>"` a un script con dos
+amarrada con `command="/usr/local/sbin/mcp-create-ops create",restrict,from="<IP del servidor>"` a un script con dos
 verbos, `keyctl` y `pair`.
 
 **Qué cuesta.** El token ops gana, cada uno en una sola ruta:
@@ -273,8 +279,8 @@ verbos, `keyctl` y `pair`.
 | `MCPCreateNet` | `SDN.Use` | `/sdn/zones/localnetwork/<bridge>` |
 
 `VM.Allocate` también permite destruir; por eso va en un pool y no en `/vms`: el token solo puede destruir
-contenedores que él creó. El script tampoco acepta guests fuera de ese pool, y el token no puede meter
-otros en él. Quien tome el servidor podría, sin Telegram, crear contenedores hasta llenar el storage,
+contenedores que él creó. El script tampoco acepta guests fuera de ese pool (salvo que des
+[`pair-guests`](#parear-contenedores-existentes-opcional)), y el token no puede meter otros en él. Quien tome el servidor podría, sin Telegram, crear contenedores hasta llenar el storage,
 destruir los del pool, subir o reemplazar plantillas e ISO en el storage de plantillas, y tener root
 dentro de los contenedores del pool. **No agregues otros guests al pool `mcp-created`**: le darías al servidor
 el poder de destruirlos y entrar en ellos.
@@ -287,8 +293,35 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmo
   --server lxc --guests none --create-lxc yes
 ```
 
-Las siguientes ejecuciones conservan la elección. `--create-lxc no` quita los privilegios y la llave; los
+Las siguientes ejecuciones conservan la elección. `--create-lxc no` quita los privilegios y la llave (con
+`pair-guests` activo la llave se queda, solo para parear); los
 contenedores, su pareo y el pool se quedan.
+
+## Parear contenedores existentes (opcional)
+
+El instalador parea guests, desde un nodo. Con el permiso `pair-guests`, `lxc_pair` también acepta **cualquier
+contenedor sin privilegios encendido** del cluster, por ejemplo uno que creó otro script, tras aprobación en
+Telegram. El mensaje avisa cuando el contenedor no lo creó este servidor. Viene apagado y no necesita
+`create-lxc`.
+
+- Las VM y los contenedores privilegiados se siguen pareando con el instalador (`--add-guests`), igual que los
+  guests que él ya pareó. El LXC del propio servidor se rechaza.
+- Solo Debian y Ubuntu; el acceso `ops` necesita el permiso `commands`.
+- Los tokens de API no ganan nada. Usa la llave `mcp-create` descrita arriba: su comando forzado pasa a ser
+  `mcp-create-ops pair` (o `create pair`), y el script del nodo hace cumplir cuál de los dos diste.
+
+**Qué cuesta.** Sin él, la llave solo alcanza los contenedores del pool `mcp-created`. Con él, quien tome el
+servidor puede, sin Telegram, parear todos los contenedores sin privilegios del cluster y, si diste
+`commands`, ser root en todos. Sin `commands` obtiene los diagnósticos de solo lectura.
+
+Para activarlo, ejecuta de nuevo el instalador y agrega `pair-guests` a la lista que muestra:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- \
+  --server lxc --guests none --reconfigure permissions
+```
+
+Al quitarlo, la llave pierde ese acceso; los contenedores ya pareados siguen pareados.
 
 ## Apagado planificado del cluster
 

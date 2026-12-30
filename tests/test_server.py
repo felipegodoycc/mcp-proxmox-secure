@@ -8,6 +8,7 @@ from conftest import TOKEN
 from mcp import Client
 
 from mcp_proxmox_secure import approvals
+from mcp_proxmox_secure.pve import PVEError
 from mcp_proxmox_secure.server import BearerAuth, build, client_for
 
 
@@ -635,4 +636,32 @@ async def test_guest_config_and_token_permissions_are_reads(ops) -> None:
         ("/nodes/node1/lxc/108/config", {}),
         ("/access/permissions", {"userid": "mcp@pve!ops", "path": "/nodes"}),
     ]
+    assert ops.tg.asked == []
+
+
+@pytest.mark.anyio
+async def test_node_storage_joins_the_disk_layers_and_survives_a_broken_one(ops) -> None:
+    async def get(path, **params):
+        assert not params  # the read token is enough
+        if path.endswith("/disks/lvmthin"):
+            raise PVEError("HTTP 500: lvs failed")
+        if path.endswith("/zfs/slow"):
+            raise httpx.ReadTimeout("")
+        return {
+            "/nodes/node1/storage": [{"storage": "tank", "type": "zfspool", "total": 9, "used": 4, "avail": 5, "x": 1}],
+            "/nodes/node1/disks/lvm": {"children": [{"name": "vg0", "size": 100, "free": 40, "children": []}]},
+            "/nodes/node1/disks/zfs": [{"name": "tank", "health": "ONLINE", "size": 10}, {"name": "slow"}],
+            "/nodes/node1/disks/zfs/tank": {"name": "tank", "children": [{"name": "/dev/vg0/zfs"}]},
+        }[path]
+
+    ops.pve.get = get
+    async with Client(build(ops)) as c:
+        r = await c.call_tool("node_storage", {"node": "node1"})
+    assert not r.is_error, r.content[0].text
+    data = json.loads(r.content[0].text)
+    assert data["storages"] == [{"storage": "tank", "type": "zfspool", "total": 9, "used": 4, "avail": 5}]
+    assert data["lvm_volume_groups"][0]["free"] == 40
+    assert data["lvm_thin_pools"] == [{"error": "PVEError: HTTP 500: lvs failed"}]
+    assert data["zfs_details"][0]["children"][0]["name"] == "/dev/vg0/zfs"
+    assert "ReadTimeout" in data["zfs_details"][1][0]["error"]
     assert ops.tg.asked == []

@@ -1,6 +1,6 @@
 ---
 name: create-lxc
-description: Create a new unprivileged LXC container on Proxmox through mcp-proxmox-secure and leave it ready for the guest_* tools (choose and download a template, create, start, pair). Use when the user wants a new container, for example a Debian LXC for Docker.
+description: Create a new unprivileged LXC container on Proxmox through mcp-proxmox-secure and leave it ready for the guest_* tools (choose and download a template, create, start, pair), or pair one that already exists. Use when the user wants a new container, for example a Debian LXC for Docker, or wants the guest_* tools to work in an existing one.
 ---
 
 # Create an LXC
@@ -16,6 +16,10 @@ Each step that changes something is its own approval. Wait for its end state (`a
 5. **Create.** `lxc_create`. If it fails after "created", the container exists: do not create it again; report what is missing.
 6. **Pair.** `lxc_pair(vmid, access)`: `ops` if approved changes will run inside it (installing Docker needs this), `read` for diagnostics only. Debian and Ubuntu only.
 7. **Verify.** `guest_config`, then `guest_resources` and `guest_services`: they must answer from inside the new container.
+
+## A container that already exists
+
+`lxc_pair` alone also pairs a running unprivileged container that something else created, if the server has the `pair-guests` permission (`mcp_version` lists it). Without it, or for a VM or a privileged container, a person pairs it with the installer (`--add-guests`).
 
 ## Docker
 

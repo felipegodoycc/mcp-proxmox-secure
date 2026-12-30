@@ -1,13 +1,15 @@
 #!/bin/bash
 # shellcheck disable=SC2016  # perl code is single-quoted on purpose
-# LXC creation helper. The MCP server's mcp-create root key on the Proxmox nodes is pinned to it:
-#   command="/usr/local/sbin/mcp-create-ops",restrict,from="<server IP>" ssh-ed25519 ... mcp-create
+# LXC creation and pairing helper. The MCP server's mcp-create root key on the Proxmox nodes is pinned to it:
+#   command="/usr/local/sbin/mcp-create-ops create pair",restrict,from="<server IP>" ssh-ed25519 ... mcp-create
+# Its arguments there are what the user granted: "create" (create-lxc), "pair" (pair-guests), or both.
 # It does the two things a Proxmox API token cannot, and nothing else:
 #   keyctl <vmid>           turn on the keyctl feature (Proxmox reserves it to root@pam) of a stopped container
 #   pair <vmid> <read|ops>  install the MCP's guest side in a running container and print its address and SSH host key
-# Both only touch unprivileged containers on this node that are in the pool mcp-created. The API token can
-# create containers in that pool but cannot add existing guests to it (that needs Pool.Allocate), so a stolen
-# key reaches no other guest. The keys and scripts it installs come from LIB, written by install.sh.
+# Both only touch unprivileged containers on this node. With "create" alone, only those in the pool mcp-created:
+# the API token can create containers in that pool but cannot add existing guests to it (that needs
+# Pool.Allocate), so a stolen key reaches no other guest. With "pair", pairing reaches every unprivileged
+# container of the node. The keys and scripts it installs come from LIB, written by install.sh.
 set -euo pipefail
 set -f # words from SSH are never globbed
 
@@ -19,14 +21,18 @@ node=$(hostname)
 die() { echo "mcp-create-ops: $*" >&2; exit 2; }
 json() { perl -MJSON::PP -0777 -ne "$1"; }
 
-check_ct() { # check_ct <vmid>: sets $config (JSON), or refuses
+in_pool() {
+	pvesh get /pools --poolid "$POOL" --output-format json | VMID=$1 NODE=$node json '
+		exit !grep { ($_->{vmid} // 0) == $ENV{VMID} && $_->{type} eq "lxc" && $_->{node} eq $ENV{NODE} }
+			map { @{$_->{members}} } @{decode_json($_)}'
+}
+
+check_ct() { # check_ct <vmid> [any]: sets $config (JSON), or refuses; any: also outside the pool
 	local vmid=$1
 	[[ $vmid =~ ^[1-9][0-9]{2,8}$ ]] || die "invalid VMID"
-	pvesh get /pools --poolid "$POOL" --output-format json | VMID=$vmid NODE=$node json '
-		exit !grep { ($_->{vmid} // 0) == $ENV{VMID} && $_->{type} eq "lxc" && $_->{node} eq $ENV{NODE} }
-			map { @{$_->{members}} } @{decode_json($_)}' ||
-		die "$vmid is not a container of the pool $POOL on this node"
-	config=$(pvesh get "/nodes/$node/lxc/$vmid/config" --output-format json) || die "cannot read the config of $vmid"
+	[[ ${2:-} == any ]] || in_pool "$vmid" || die "$vmid is not a container of the pool $POOL on this node"
+	config=$(pvesh get "/nodes/$node/lxc/$vmid/config" --output-format json) ||
+		die "cannot read the config of $vmid: is it a container of this node?"
 	json 'exit !decode_json($_)->{unprivileged}' <<<"$config" || die "container $vmid is privileged"
 }
 
@@ -51,6 +57,7 @@ pair() {
 		sleep 2
 	done
 	[[ -n $ip ]] || die "container $vmid has no route to the MCP server: check its network"
+	[[ $ip != "$from" ]] || die "container $vmid is the MCP server itself"
 	in_ct '. /etc/os-release; case " $ID ${ID_LIKE:-} " in *" debian "* | *" ubuntu "*) ;; *) exit 1 ;; esac' </dev/null ||
 		die "unsupported OS in container $vmid (Debian or Ubuntu needed)"
 	tar -C "$LIB" -cz install-guest.sh mcp-guest-read mcp-guest-ops |
@@ -63,12 +70,22 @@ pair() {
 	echo "paired $ip $hostkey" # last line, parsed by the server
 }
 
-if [[ -n ${SSH_ORIGINAL_COMMAND+x} ]]; then read -r -a a <<<"$SSH_ORIGINAL_COMMAND"; else a=("$@"); fi
+if [[ -n ${SSH_ORIGINAL_COMMAND+x} ]]; then
+	groups=" ${*:-create} " # key lines from before pair-guests have no arguments
+	read -r -a a <<<"$SSH_ORIGINAL_COMMAND"
+else
+	groups=" create pair "
+	a=("$@")
+fi
 case "${#a[@]} ${a[0]:-}" in
-"2 keyctl") check_ct "${a[1]}"; keyctl "${a[1]}" ;;
+"2 keyctl")
+	[[ $groups == *" create "* ]] || die "the create-lxc permission is off"
+	check_ct "${a[1]}"; keyctl "${a[1]}"
+	;;
 "3 pair")
 	[[ ${a[2]} == read || ${a[2]} == ops ]] || die "access must be read or ops"
-	check_ct "${a[1]}"; pair "${a[1]}" "${a[2]}"
+	if [[ $groups == *" pair "* ]]; then check_ct "${a[1]}" any; else check_ct "${a[1]}"; fi
+	pair "${a[1]}" "${a[2]}"
 	;;
 *) die "usage: keyctl <vmid> | pair <vmid> read|ops" ;;
 esac

@@ -119,6 +119,7 @@ def make_ops(tmp_path: Path) -> Ops:
         guests={107: Guest(107, host="192.0.2.7"), 108: Guest(108)},
         ssh_node_key="nk", nodes={"node1": "192.0.2.50"},
         create=Create("ck", storage="tank", template_storage="local", bridge="vmbr0", hosts={"node1": "192.0.2.50"}),
+        ssh_pair_key="ck", pair_hosts={"node1": "192.0.2.50"},
     )  # fmt: skip
     ops = Ops(cfg, FakePVE(), FakeSSH(), Store(cfg.state_db), FakeTelegram(), Audit(cfg.audit_log))  # type: ignore[arg-type]
     ops.approval_wait_s = 0

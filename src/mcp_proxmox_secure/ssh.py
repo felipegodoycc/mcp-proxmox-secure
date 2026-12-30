@@ -72,7 +72,7 @@ class SSH:
     async def create(self, host: str, *words: str) -> Result:
         """A verb of mcp-create-ops on a Proxmox node; pairing may install packages, so it gets more time."""
         if self._create_key is None:
-            raise ValueError("LXC creation is not configured ([create] ssh_key)")
+            raise ValueError("LXC creation and pairing are not configured ([create] or [pair] ssh_key)")
         for w in words:
             if not _WORD.match(w):
                 raise ValueError(f"refusing to send {w!r} to the node dispatcher")
