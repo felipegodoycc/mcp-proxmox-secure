@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from mcp_proxmox_secure.approvals import Store
-from mcp_proxmox_secure.config import Config, Guest
+from mcp_proxmox_secure.config import Config, Create, Guest
 from mcp_proxmox_secure.server import Audit, Ops, token_digest
 from mcp_proxmox_secure.ssh import _WORD, Result
 
@@ -46,6 +46,8 @@ class FakeSSH:
         self.reads: list[tuple[str, ...]] = []
         self.ops_calls: list[str] = []
         self.node_calls: list[tuple[str, ...]] = []
+        self.create_calls: list[tuple[str, ...]] = []
+        self.create_reply = Result(0, "done")
         self.node_status: list[Result] = []  # replies to "status", in order
 
     async def read(self, host: str, *words: str) -> Result:
@@ -57,6 +59,12 @@ class FakeSSH:
     async def ops(self, host: str, command: str, timeout: int = 1800) -> Result:
         self.ops_calls.append(command)
         return Result(0, "restarted")
+
+    async def create(self, host: str, *words: str) -> Result:
+        if not all(_WORD.match(w) for w in words):
+            raise ValueError("invalid word")
+        self.create_calls.append((host, *words))
+        return self.create_reply
 
     async def node(self, host: str, *words: str) -> Result:
         if not all(_WORD.match(w) for w in words):
@@ -110,5 +118,8 @@ def make_ops(tmp_path: Path) -> Ops:
         approval_ttl_minutes=15, snapshot_retention_days=3,
         guests={107: Guest(107, host="192.0.2.7"), 108: Guest(108)},
         ssh_node_key="nk", nodes={"node1": "192.0.2.50"},
+        create=Create("ck", storage="tank", template_storage="local", bridge="vmbr0", hosts={"node1": "192.0.2.50"}),
     )  # fmt: skip
-    return Ops(cfg, FakePVE(), FakeSSH(), Store(cfg.state_db), FakeTelegram(), Audit(cfg.audit_log))  # type: ignore[arg-type]
+    ops = Ops(cfg, FakePVE(), FakeSSH(), Store(cfg.state_db), FakeTelegram(), Audit(cfg.audit_log))  # type: ignore[arg-type]
+    ops.approval_wait_s = 0
+    return ops
