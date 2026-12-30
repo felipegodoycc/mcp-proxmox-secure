@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: the installer stopped with `Host key verification failed` when it had to reach a node whose key is only in `/etc/pve/nodes/<node>/ssh_known_hosts`, where Proxmox VE 9 keeps it. It now uses that file, as Proxmox does, and checks root SSH to every node before changing anything when a permission needs a script on the nodes.
 - Fix: `cluster_shutdown` failed with `Temporary failure in name resolution` and left the nodes up when the DNS server was one of the HA guests it had just stopped: the Telegram notice before the node shutdowns is now best-effort.
 - Turning off a permission that uses a root key on the nodes now also deletes the server's private key, so a line left on a node the installer could not reach opens nothing.
 - Optional permission `grow-storage` (off by default): `node_zfs_grow` grows a ZFS pool that sits on an LVM volume from the unassigned space of its volume group, after approval in Telegram with the sizes before and after. It is not reversible. The node refuses unless the pool is `ONLINE`, its single device is a linear LVM volume of the size that was approved, and a reserve stays unassigned. It uses the `mcp-node` key, whose forced command now names what was granted (`maintenance`, `storage`); the API tokens gain nothing. Existing installations: re-run the installer with `--reconfigure permissions`.

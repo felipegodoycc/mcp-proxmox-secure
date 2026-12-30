@@ -209,10 +209,13 @@ done < <(
 )
 ((${#g_type[@]})) || die "no guests found in the cluster"
 
-# Run a command on a node: locally, or over the cluster's root SSH.
+# Run a command on a node: locally, or over the cluster's root SSH, with the options Proxmox itself uses
+# (PVE::SSHInfo): each node publishes its host key in the cluster filesystem.
 on_node() {
-	local node=$1; shift
-	if [[ $node == "$local_node" ]]; then "$@"; else ssh -o BatchMode=yes -o HostKeyAlias="$node" "root@${node_ip[$node]:-$node}" -- "$(printf '%q ' "$@")"; fi
+	local node=$1 opts=(-o BatchMode=yes -o HostKeyAlias="$1"); shift
+	local known=${PVE_NODES_DIR:-/etc/pve/nodes}/$node/ssh_known_hosts
+	[[ ! -f $known ]] || opts+=(-o UserKnownHostsFile="$known" -o GlobalKnownHostsFile=none)
+	if [[ $node == "$local_node" ]]; then "$@"; else ssh "${opts[@]}" "root@${node_ip[$node]:-$node}" -- "$(printf '%q ' "$@")"; fi
 }
 
 # Run a bash script inside a guest. Prints its output; returns its exit code.
@@ -566,6 +569,11 @@ if [[ $create_lxc == yes ]]; then
 	export MCP_CREATE_STORAGE=$create_storage MCP_CREATE_TEMPLATE_STORAGE=$create_template_storage MCP_CREATE_BRIDGE=$create_bridge
 else
 	unset MCP_CREATE_STORAGE MCP_CREATE_TEMPLATE_STORAGE MCP_CREATE_BRIDGE
+fi
+if [[ $node_maint == yes || $create_lxc == yes ]] || has grow-storage || has pair-guests; then
+	for n in "${!node_ip[@]}"; do # before changing anything
+		on_node "$n" true </dev/null || die "no root SSH from $local_node to $n, needed to install the node scripts. Nothing was changed. Try: pvecm updatecerts (on $n, then here)"
+	done
 fi
 # Every run: creates what is missing and brings the roles and ACLs up to date (new versions may add
 # privileges, e.g. VM.Replicate). Existing tokens are kept.
