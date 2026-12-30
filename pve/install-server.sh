@@ -26,7 +26,7 @@ fi
 chown -R root:mcp-proxmox-secure "$out"
 find "$out" -type d -exec chmod 0750 {} +
 find "$out" -type f -exec chmod 0640 {} +
-for k in mcp-read mcp-ops mcp-node; do
+for k in mcp-read mcp-ops mcp-node mcp-create; do
 	if [[ -f $out/ssh/$k ]]; then chown mcp-proxmox-secure "$out/ssh/$k" && chmod 0600 "$out/ssh/$k"; fi
 done
 

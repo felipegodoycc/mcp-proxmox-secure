@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Optional LXC creation (`--create-lxc yes`, off by default), after approval in Telegram: `lxc_template_download`, `lxc_create` (unprivileged only, never overwrites a VMID, every parameter in the message) and `lxc_pair`, which makes the `guest_*` tools work in the new container; `lxc_create_options` (read) lists templates, the next free VMID and free space. The ops token gains `VM.Allocate` on the pool `mcp-created` only, `Datastore.AllocateSpace`, `Datastore.AllocateTemplate` and `SDN.Use` on the storages and bridge you choose. `keyctl`, which Proxmox reserves to `root@pam`, and pairing go through `mcp-create-ops`, the only command a new root SSH key may run on the nodes. Existing installations: re-run the installer with that option. See the README for the cost. New skill `create-lxc`.
+
 ## 0.2.0 (2026-12-24)
 
 - Tools that need approval now tell the client that approval is expected (MCP progress notification) and wait up to one minute for approval and execution, returning the result directly. After that the call returns the action id; the request stays valid and the client checks with `action_status`. Clients need a tool timeout above 60 seconds.
