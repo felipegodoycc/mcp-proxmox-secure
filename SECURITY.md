@@ -21,6 +21,10 @@ mcp-proxmox-secure gives an AI assistant access to your infrastructure. It is de
 | Someone presses Approve who should not | Only listed Telegram user ids, in the configured chat, before expiry. Each action can be claimed once. | Your Telegram account becomes an approval credential: protect it with 2FA. |
 | Secrets end up in model context | Best-effort masking of common secret patterns. No read tool opens configuration files. | Masking is pattern-based and can miss things. Whatever the tools return is sent to the model provider. |
 
+## Reducing what a compromise gives
+
+Most of the residual risks above come from a permission you can leave out: `commands` (root in the guests), `power`, `snapshots`, `config`, `replication`, `ha-rules`, `cluster-shutdown`, `node-maintenance` and `create-lxc`. The installer revokes the privileges and keys behind the ones you do not grant, so a compromised server does not have them either. `Sys.Console` on `/` stays while either `ha-rules` or `cluster-shutdown` is granted. See "Choosing permissions" in the README.
+
 ## What is out of scope
 
 - Deleting guests, disks or storage, and changing firewall, permissions or cluster networking: no tool exists for these.

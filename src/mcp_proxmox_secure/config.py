@@ -14,6 +14,10 @@ def _secret(path: str) -> str:
     return value
 
 
+# node maintenance, LXC creation and Home Assistant are permissions too, granted by their own sections
+PERMISSIONS = frozenset({"power", "snapshots", "config", "replication", "ha-rules", "cluster-shutdown", "commands"})
+
+
 @dataclass(frozen=True)
 class Guest:
     vmid: int
@@ -59,6 +63,7 @@ class Config:
     approval_ttl_minutes: int
     snapshot_retention_days: int
     guests: dict[int, Guest] = field(default_factory=dict)
+    permissions: frozenset[str] = PERMISSIONS
     # node maintenance (optional): root key pinned to mcp-node-ops on every node, node name -> SSH address
     ssh_node_key: str | None = None
     nodes: dict[str, str] = field(default_factory=dict)
@@ -87,6 +92,9 @@ def load(path: str | Path) -> Config:
         )
         for vmid, g in raw.get("guests", {}).items()
     }
+    permissions = frozenset(raw.get("permissions", {}).get("granted", PERMISSIONS))
+    if unknown := permissions - PERMISSIONS:
+        raise ValueError(f"[permissions] granted: unknown {', '.join(sorted(unknown))}")
     nodes = raw.get("nodes", {})
     hass = raw.get("homeassistant", {})
     approvers = frozenset(int(i) for i in tg["approver_ids"])
@@ -116,6 +124,7 @@ def load(path: str | Path) -> Config:
         approval_ttl_minutes=int(tg.get("approval_ttl_minutes", 15)),
         snapshot_retention_days=int(raw.get("snapshots", {}).get("retention_days", 3)),
         guests=guests,
+        permissions=permissions,
         ssh_node_key=nodes.get("ssh_key"),
         nodes=dict(nodes.get("hosts", {})) if nodes.get("ssh_key") else {},
         create=Create(**raw["create"]) if "create" in raw else None,

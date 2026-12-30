@@ -49,7 +49,7 @@ from starlette.routing import Mount
 
 from . import __version__, approvals
 from .approvals import Action, Store, Telegram
-from .config import Config, Guest
+from .config import PERMISSIONS, Config, Guest
 from .ha import HA, HAError
 from .pve import PVE, PVEError
 from .redact import redact
@@ -87,6 +87,46 @@ HA_SID = re.compile(r"^(ct|vm):[0-9]+$")
 Storage = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$", description="Proxmox storage id.")]
 JobId = Annotated[str, Field(pattern=r"^[1-9][0-9]{2,8}-[0-9]{1,3}$", description="Replication job id, e.g. 108-0.")]
 
+# The permission each tool needs; tools without one are always there. See the installer for what each grants.
+TOOL_PERMISSION = {
+    "guest_start": "power",
+    "guest_power": "power",
+    "guest_snapshot": "snapshots",
+    "guest_rollback": "snapshots",
+    "guest_configure": "config",
+    "guest_resize_disk": "config",
+    "storage_content": "config",  # without VM.Config.Disk, Proxmox silently hides guest disks from the list
+    "replication_create": "replication",
+    "replication_run": "replication",
+    "cluster_ha_rule_set": "ha-rules",
+    "cluster_shutdown": "cluster-shutdown",
+    "cluster_ha_restore": "cluster-shutdown",
+    "guest_restart_service": "commands",
+    "guest_restart_container": "commands",
+    "guest_upgrade_packages": "commands",
+    "guest_run_command": "commands",
+    "node_maintenance_status": "node-maintenance",
+    "node_upgrade": "node-maintenance",
+}
+
+# The same for queued actions, by kind: one requested before a permission was taken away must not run after.
+KIND_PERMISSION = {
+    "power": "power",
+    "rollback": "snapshots",
+    "guest_config": "config",
+    "disk_resize": "config",
+    "replication_create": "replication",
+    "replication_run": "replication",
+    "cluster_ha_rule": "ha-rules",
+    "cluster_shutdown": "cluster-shutdown",
+    "cluster_ha_restore": "cluster-shutdown",
+    "ssh": "commands",
+    "node_upgrade": "node-maintenance",
+    "lxc_template_download": "create-lxc",
+    "lxc_create": "create-lxc",
+    "lxc_pair": "create-lxc",
+}
+
 INSTRUCTIONS = """\
 Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
 For Home Assistant OS, when the ha_* tools are present, use them instead of SSH.
@@ -98,7 +138,9 @@ Never try to work around an approval or a refusal. Prefer
 reading logs and status before proposing a change. In explanation, say plainly
 what the action will do and what it interrupts; in reason, why it is needed. The
 approver reads both, in the user's language. Do not read secrets or configuration files with
-credentials unless the user asked for it; that requires guest_run_command."""
+credentials unless the user asked for it; that requires guest_run_command.
+If a tool you need does not exist, its permission may be off: mcp_version lists
+them. Tell the user, who can change them with the installer; do not work around it."""
 
 
 def h(value: Any) -> str:
@@ -398,6 +440,11 @@ class Ops:
             tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, path)
 
+    @property
+    def permissions(self) -> dict[str, bool]:
+        granted = {p: p in self.cfg.permissions for p in sorted(PERMISSIONS)}
+        return {**granted, "node-maintenance": bool(self.cfg.nodes), "create-lxc": self.cfg.create is not None}
+
     async def finished(self, upid: str) -> str:
         """Wait for a Proxmox task that must succeed."""
         status = (await self.pve.wait_task(upid, 1800)).get("exitstatus") or "unknown"
@@ -449,6 +496,9 @@ class Ops:
         return f"paired {a.vmid} at {host} (access: {a.params['access']}); the guest_* tools work now"
 
     async def execute(self, a: Action) -> str:
+        needs = KIND_PERMISSION.get(a.kind)
+        if needs and not self.permissions[needs]:
+            return f"FAILED: the {needs} permission was taken away after this was requested; nothing ran"
         if a.kind == "lxc_template_download":
             p = a.params
             await self.finished(
@@ -633,6 +683,8 @@ class Ops:
 
     def snapshots(self, kind: str, vmid: int) -> bool:
         """Whether an approved action of this kind takes a snapshot of the guest first."""
+        if "snapshots" not in self.cfg.permissions:
+            return False
         if kind == "ha":
             g = self.cfg.guests.get(vmid)
             return bool(vmid) and (g is None or g.snapshot_before_changes)
@@ -671,7 +723,7 @@ class Ops:
 
     async def prune_snapshots(self) -> None:
         """Hourly: delete this server's own automatic snapshots older than the retention period."""
-        while True:
+        while "snapshots" in self.cfg.permissions:
             cutoff = time.time() - self.cfg.snapshot_retention_days * 86400
             for vmid in {*self.cfg.guests, *([self.cfg.ha_vmid] if self.cfg.ha_vmid else [])}:
                 try:
@@ -705,13 +757,14 @@ def build(ops: Ops) -> MCPServer:
 
     @mcp.tool(annotations=READ)
     async def mcp_version() -> str:
-        """Return the running version and the last self-update result."""
+        """This server's version, the last self-update result, and which permissions the user granted it."""
         result = UPDATE_DIR / "update-result"
         return json.dumps(
             {
                 "version": __version__,
                 "updater_installed": UPDATER.exists(),  # noqa: ASYNC240
                 "update_result": result.read_text(encoding="utf-8") if result.exists() else None,
+                "permissions": ops.permissions,
             }
         )
 
@@ -1346,6 +1399,9 @@ def build(ops: Ops) -> MCPServer:
         return dump({"id": a.id, "status": a.status, "vmid": a.vmid, "kind": a.kind, "params": a.params,
                      "approver": a.approver, "result": a.result})  # fmt: skip
 
+    for name, permission in TOOL_PERMISSION.items():
+        if not ops.permissions[permission]:
+            mcp.remove_tool(name)
     if ops.cfg.create is not None:
         lxc_tools(mcp, ops)
     if ops.ha is not None:
@@ -1522,6 +1578,8 @@ def lxc_tools(mcp: MCPServer, ops: Ops) -> None:
             raise ToolError(f"{vmid} was not created by lxc_create; pair it with the installer (--add-guests)")
         if vmid in ops.static_guests:
             raise ToolError(f"{vmid} was paired by the installer; use the installer to change it")
+        if access == "ops" and "commands" not in ops.cfg.permissions:
+            raise ToolError('the "commands" permission is off: only read access')
         if g["node"] not in cfg.hosts:
             raise ToolError(f"{g['node']} is not set up for LXC creation; re-run the installer")
         if g.get("status") != "running":

@@ -32,7 +32,7 @@ fi
 repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver='' reconfigure='' rotate_tokens=0
-add_guests=0 node_maint='' create_lxc='' create_storage='' create_template_storage='' create_bridge='' add_client='' homeassistant='' ha_token_file='' ha_vmid=''
+add_guests=0 permissions='' node_maint='' create_lxc='' create_storage='' create_template_storage='' create_bridge='' add_client='' homeassistant='' ha_token_file='' ha_vmid=''
 tls_domain='' tls_cf_token_file='' tls_cf_zone=''
 
 usage() {
@@ -52,11 +52,16 @@ Options:
   --telegram-token-file F    file holding the Telegram bot token (default: ask)
   --telegram-chat-id ID      chat where approval requests are posted (default: ask)
   --telegram-approver IDS    Telegram user ids allowed to approve, comma-separated (default: ask)
-  --reconfigure telegram     ask the Telegram settings again, showing the current ones
-  --node-maintenance yes|no  let the MCP upgrade Proxmox nodes, one at a time, after approval (default: ask;
-                             keeps the current choice). Adds a root SSH key on every node, pinned to mcp-node-ops
-  --create-lxc yes|no        let the MCP create unprivileged LXC containers, after approval (default: ask on the first
-                             run; keeps the current choice). Widens the ops token and adds a root SSH key on every
+  --permissions LIST|all|none
+                             what the MCP may do after your approval; it only exposes the matching tools (default:
+                             explained and asked on the first run, then kept). Comma-separated, from:
+                             power, snapshots, config, replication, ha-rules, cluster-shutdown, commands,
+                             node-maintenance, create-lxc. What you leave out is revoked
+  --reconfigure telegram|permissions
+                             ask those settings again, showing the current ones
+  --node-maintenance yes|no  the node-maintenance permission alone: upgrade Proxmox nodes, one at a time, after
+                             approval. Adds a root SSH key on every node, pinned to mcp-node-ops
+  --create-lxc yes|no        the create-lxc permission alone: create unprivileged LXC containers, after approval. Widens the ops token and adds a root SSH key on every
                              node, pinned to mcp-create-ops; see the README
   --create-storage S, --create-template-storage S, --create-bridge BR
                              the only storages (container disks, templates) and bridge it may use (default: ask)
@@ -98,6 +103,7 @@ while (($#)); do
 	--reconfigure) reconfigure=$2; shift 2 ;;
 	--rotate-tokens) rotate_tokens=1; shift ;;
 	--add-client) add_client=$2; shift 2 ;;
+	--permissions) permissions=$2; shift 2 ;;
 	--node-maintenance) node_maint=$2; shift 2 ;;
 	--create-lxc) create_lxc=$2; shift 2 ;;
 	--create-storage) create_storage=$2; shift 2 ;;
@@ -139,6 +145,15 @@ valid() {
 		ask "$4" "$1" "${5:-}"
 	done
 }
+case $reconfigure in
+'' | telegram) ;;
+permissions) [[ -t 0 || -n $permissions ]] || die "--reconfigure permissions needs a terminal: use --permissions LIST" ;;
+*) die "--reconfigure accepts: telegram, permissions" ;;
+esac
+all_permissions=power,snapshots,config,replication,ha-rules,cluster-shutdown,commands,node-maintenance,create-lxc
+one="(${all_permissions//,/|})"
+permissions=${permissions// /}
+[[ -z $permissions || $permissions =~ ^(all|none|$one(,$one)*)$ ]] || die "--permissions must be all, none, or a list from: $all_permissions"
 ipv4='([0-9]{1,3}\.){3}[0-9]{1,3}'
 
 if ((add_guests)); then
@@ -442,18 +457,88 @@ fi
 
 # ---- node side: directory, SSH identities, Proxmox tokens, CA ----
 install -d -m 0700 "$out" "$out/secrets" "$out/ssh"
-for k in mcp-read mcp-ops; do
+# ---- permissions: explained and asked on the first run or with --reconfigure permissions, then kept ----
+cur_permissions() { # what the current configuration has; before this choice existed, everything up to commands
+	local cur=power,snapshots,config,replication,ha-rules,cluster-shutdown,commands
+	if grep -q '^\[permissions\]$' "$out/config.toml" 2>/dev/null; then
+		# tolerant of hand edits: spacing, several lines, comments
+		cur=$(perl -0777 -ne '/^\[permissions\]\n(?:\s*#.*\n|\s*\n)*granted\s*=\s*\[([^\]]*)\]/m or exit 1; print join ",", $1 =~ /["\x27]([a-z-]+)["\x27]/g' "$out/config.toml") ||
+			die "cannot read [permissions] in $out/config.toml: it must hold granted = [...]"
+	fi
+	! grep -q '^\[nodes\]$' "$out/config.toml" 2>/dev/null || cur+=,node-maintenance
+	! grep -q '^\[create\]$' "$out/config.toml" 2>/dev/null || cur+=,create-lxc
+	echo "${cur#,}"
+}
+has() { [[ ,$permissions, == *,"$1",* ]]; }
+if [[ -z $permissions ]]; then
+	permissions=$(cur_permissions)
+	permissions=${permissions:-none}
+	if [[ -t 0 && (! -f $out/config.toml || $reconfigure == permissions) ]]; then
+		cat <<'EOF'
+
+Permissions: what the MCP may do. Reading (status, logs, configuration) is always on. Except for starting a
+guest and taking a snapshot, every action also needs your approval in Telegram. The MCP only exposes the tools
+of what you grant. "Risk" is what someone who took over the server could do without your approval.
+
+  power             Start, shut down and reboot guests.
+                    Needs VM.PowerMgmt on /vms. Risk: stop any guest.
+  snapshots         Take snapshots, roll back, and snapshot a guest before each approved change.
+                    Needs VM.Snapshot and VM.Snapshot.Rollback on /vms. Without it changes have NO automatic
+                    way back. Risk: roll a guest back, losing later data.
+  config            Change CPU, memory, network, options and disk size of guests; list guest disks in storages.
+                    Needs VM.Config.* on /vms. Risk: break the configuration of any guest.
+  replication       Create replication jobs and run them now.
+                    Needs VM.Replicate on /vms. Risk: fill the storage of the target node.
+  ha-rules          Decide on which nodes HA runs each guest.
+                    Needs Sys.Console on / (not on the nodes). Risk: move or stop HA guests.
+  cluster-shutdown  Planned power-off of the whole cluster, and restoring HA afterwards.
+                    Needs Sys.PowerMgmt on /nodes and Sys.Console on /. Risk: power off every node.
+  commands          Inside the guests you choose: restart services and containers, upgrade packages, run commands.
+                    Needs an SSH key that is root in those guests. Risk: root in all of them.
+  node-maintenance  Upgrade the Proxmox nodes, one at a time.
+                    Needs a root SSH key on every node, pinned to one script. Risk: upgrade and reboot nodes.
+  create-lxc        Create unprivileged containers and pair them.
+                    Needs VM.Allocate on its own pool, space on one storage, one bridge, and a root SSH key on
+                    every node, pinned to one script. Risk: fill that storage; root in the containers it created.
+
+EOF
+		ask "Permissions (all, none, or a comma-separated list)" permissions "$permissions"
+		valid permissions "^(all|none|$one(, *$one)*)\$" "all, none, or a list from: $all_permissions" "Permissions"
+		permissions=${permissions// /}
+	fi
+fi
+case $permissions in all) permissions=$all_permissions ;; none) permissions='' ;; esac
+create_clean=$([[ $create_lxc != no && $(cur_permissions) != *create-lxc* ]] || echo 1) # asked to turn it off, or it was on
+# the single-permission flags win over the list
+[[ -n $node_maint ]] || node_maint=$(has node-maintenance && echo yes || echo no)
+[[ -n $create_lxc ]] || create_lxc=$(has create-lxc && echo yes || echo no)
+valid node_maint '^(yes|no)$' "yes or no" "Node maintenance (yes/no)"
+valid create_lxc '^(yes|no)$' "yes or no" "LXC creation (yes/no)"
+granted=()
+for p in ${all_permissions//,/ }; do
+	[[ $p == node-maintenance || $p == create-lxc ]] || ! has "$p" || granted+=("$p")
+done
+MCP_PERMISSIONS=$(IFS=, && echo "${granted[*]}")
+export MCP_PERMISSIONS
+keys=(mcp-read)
+if has commands; then
+	keys+=(mcp-ops)
+	if [[ ! -f $out/ssh/mcp-ops && -s $out/guests.list ]]; then
+		say "commands: new SSH key. Pair again, with --ops-guests, every guest where approved commands should run"
+	fi
+else
+	((${#ops[@]} == 0)) || say "without the commands permission, guests are paired read-only"
+	ops=()
+	if [[ -f $out/ssh/mcp-ops ]]; then
+		say "commands: deleting the MCP's root key; to remove its public half from a guest too, pair it again (read only)"
+		rm -f "$out/ssh/mcp-ops" "$out/ssh/mcp-ops.pub"
+	fi
+fi
+for k in "${keys[@]}"; do
 	[[ -f $out/ssh/$k ]] || ssh-keygen -q -t ed25519 -N '' -C "$k" -f "$out/ssh/$k"
 done
-# ---- LXC creation (opt-in): asked on the first run; later runs keep the choice unless a flag changes it ----
+# ---- LXC creation (opt-in) ----
 cur_create() { sed -n '/^\[create\]$/,/^$/s/^'"$1"' = "\(.*\)"$/\1/p' "$out/config.toml" 2>/dev/null || true; }
-create_clean=$([[ $create_lxc != no && -z $(cur_create storage) ]] || echo 1) # asked to turn it off, or it was on
-if [[ -z $create_lxc ]]; then
-	create_lxc=no
-	[[ -z $(cur_create storage) ]] || create_lxc=yes
-	[[ -f $out/config.toml ]] || ask "Let the MCP create unprivileged LXC containers, only after Telegram approval? It widens its API token and adds a root SSH key on every node that can only run mcp-create-ops (yes/no)" create_lxc "$create_lxc"
-fi
-valid create_lxc '^(yes|no)$' "yes or no" "LXC creation (yes/no)"
 if [[ $create_lxc == yes ]]; then
 	one_of() { # one_of <var> <prompt> <choices...>: no silent default, the answer becomes a permission
 		local names; names=$(printf '%s\n' "${@:3}" | paste -sd'|')
@@ -501,12 +586,6 @@ known_host() {
 }
 
 # ---- node maintenance (opt-in): a root key on the nodes that can only run mcp-node-ops ----
-if [[ -z $node_maint ]]; then # asked on the first run; later runs keep the choice unless the flag changes it
-	node_maint=no
-	if grep -q '^\[nodes\]' "$out/config.toml" 2>/dev/null; then node_maint=yes; fi
-	[[ -f $out/config.toml ]] || ask "Let the MCP upgrade Proxmox nodes, one at a time and only after Telegram approval? It adds a root SSH key on every node that can only run mcp-node-ops (yes/no)" node_maint "$node_maint"
-fi
-valid node_maint '^(yes|no)$' "yes or no" "Node maintenance (yes/no)"
 root=${MCP_NODE_ROOT:-} # tests install into a scratch directory
 if [[ $node_maint == yes ]]; then
 	[[ -f $out/ssh/mcp-node ]] || ssh-keygen -q -t ed25519 -N '' -C mcp-node -f "$out/ssh/mcp-node"
@@ -536,7 +615,8 @@ done
 if [[ $create_lxc == yes ]]; then
 	[[ -f $out/ssh/mcp-create ]] || ssh-keygen -q -t ed25519 -N '' -C mcp-create -f "$out/ssh/mcp-create"
 	stage=$(mktemp -d)
-	cp "$repo/pve/mcp-create-ops" "$repo"/guest/{install-guest.sh,mcp-guest-read,mcp-guest-ops} "$out"/ssh/mcp-{read,ops}.pub "$stage"
+	cp "$repo/pve/mcp-create-ops" "$repo"/guest/{install-guest.sh,mcp-guest-read,mcp-guest-ops} "$out/ssh/mcp-read.pub" "$stage"
+	if has commands; then cp "$out/ssh/mcp-ops.pub" "$stage"; fi
 	echo "$mcp_ip" >"$stage/from"
 	key_line="command=\"/usr/local/sbin/mcp-create-ops\",restrict,from=\"$mcp_ip\" $(cat "$out/ssh/mcp-create.pub")"
 fi
@@ -604,6 +684,7 @@ config=$out/config.toml
 if [[ -f $config ]]; then
 	# keep everything the user edited; rewrite only the generated guest list
 	sed -i '/^# --- guests (generated by install.sh) ---$/,$d' "$config"
+	perl -0777 -pi -e 's/^\[permissions\]\n(?:\s*#.*\n|\s*\n)*granted\s*=\s*\[[^\]]*\].*\n?//m' "$config" # one written by hand: it was read above and is generated below
 else
 	# every node's API, this node first: the server moves on to the next one if a node is down
 	urls="\"https://${node_ip[$local_node]}:8006\""
@@ -651,6 +732,7 @@ if [[ -n $homeassistant ]]; then
 fi
 {
 	echo "# --- guests (generated by install.sh) ---"
+	printf '[permissions]\ngranted = [%s]\n\n' "$([[ -z ${granted[*]} ]] || printf '"%s"\n' "${granted[@]}" | paste -sd,)"
 	if [[ $node_maint == yes ]]; then
 		printf '[nodes]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-node"\n\n[nodes.hosts]\n'
 		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
@@ -681,7 +763,6 @@ if [[ -n $client_name ]]; then
 	sed -i "/^\[clients\]/a $client_name = \"$digest\"" "$config"
 fi
 # Asked when missing or with --reconfigure telegram; flags always apply. 123456789 is the example's placeholder.
-[[ -z $reconfigure || $reconfigure == telegram ]] || die "--reconfigure accepts: telegram"
 cur_chat=$(sed -n 's/^chat_id = \(-\{0,1\}[0-9]*\).*/\1/p' "$config")
 cur_appr=$(sed -n 's/^approver_ids = \[\([0-9, ]*\)\].*/\1/p' "$config" | tr -d ' ')
 [[ $cur_chat != 123456789 ]] || cur_chat=
@@ -793,6 +874,10 @@ if [[ $server == lxc ]]; then
 	[[ -z $served ]] || base=https://$served:8765/mcp
 fi
 say "server URL: $base"
+[[ $node_maint == no ]] || granted+=(node-maintenance)
+[[ $create_lxc == no ]] || granted+=(create-lxc)
+say "permissions: $( ((${#granted[@]})) && echo "${granted[*]}" || echo "none (read only)")"
+echo "    change them with --guests none --reconfigure permissions, then reconnect your MCP clients"
 if [[ -n $client_token ]]; then
 	cat <<EOF
 

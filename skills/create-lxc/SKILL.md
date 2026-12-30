@@ -5,7 +5,7 @@ description: Create a new unprivileged LXC container on Proxmox through mcp-prox
 
 # Create an LXC
 
-Needs the `lxc_*` tools. If they are missing, LXC creation is off on that server: tell the user it is an opt-in of the installer (`--create-lxc yes`, see the README for what it grants) and stop. Do not look for another way.
+Needs the `lxc_*` tools. If they are missing, LXC creation is off on that server: tell the user it is an opt-in of the installer (permission `create-lxc`, see the README for what it grants) and stop. Do not look for another way.
 
 Each step that changes something is its own approval. Wait for its end state (`action_status`) before the next one.
 
