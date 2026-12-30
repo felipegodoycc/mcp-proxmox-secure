@@ -16,13 +16,13 @@ Every request that touches the cluster follows the same six steps, in this order
 | 5. Verify | `verify-change` | Proof that the change worked, or a rollback |
 | 6. Report | this skill | A short summary for the user |
 
-Domain skills add the specifics: `update-guest`, `homeassistant-maintenance`, `cluster-health`.
+Domain skills add the specifics: `update-guest`, `homeassistant-maintenance`, `cluster-health`, `create-lxc`.
 
 A question ("why is X slow?", "what is pending?") ends after step 2 with an answer. Only go to step 3 when the user asked for a fix, or when you found something they should decide on, and then ask before you request anything.
 
 ## Rules for every step
 
-1. **Reads are free, changes are not.** Read tools run immediately. Tools that change something return an action id and wait for a person to approve them in Telegram. `guest_start` and `guest_snapshot` run without approval: use them only when the user asked.
+1. **Reads are free, changes are not.** Read tools run immediately. Tools that change something need a person to approve them in Telegram: the call waits up to one minute, then returns the action id to check with `action_status`. `guest_start` and `guest_snapshot` run without approval: use them only when the user asked.
 2. **Never work around an approval or a refusal.** A rejected or expired action is an answer. Do not request the same thing again unless the user asks or you have new evidence, and say what changed.
 3. **One change at a time.** Request one action, wait for its end state, verify it, then decide the next one. Never queue several changes hoping they will all be approved.
 4. **Prefer the narrowest tool.** A fixed tool (`guest_restart_service`, `guest_upgrade_packages`, `ha_app_restart`) over `guest_run_command`. The approver sees the server's own description for fixed tools; free commands are only as trustworthy as your text.

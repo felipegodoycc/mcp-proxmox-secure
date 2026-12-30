@@ -22,6 +22,17 @@ class Guest:
 
 
 @dataclass(frozen=True)
+class Create:
+    """LXC creation: where new containers may go, and the root key pinned to mcp-create-ops on every node."""
+
+    ssh_key: str
+    storage: str
+    template_storage: str
+    bridge: str
+    hosts: dict[str, str]  # node name -> SSH address
+
+
+@dataclass(frozen=True)
 class Config:
     # server
     listen_host: str
@@ -51,6 +62,7 @@ class Config:
     # node maintenance (optional): root key pinned to mcp-node-ops on every node, node name -> SSH address
     ssh_node_key: str | None = None
     nodes: dict[str, str] = field(default_factory=dict)
+    create: Create | None = None  # LXC creation (optional)
     # Home Assistant OS (optional): REST API with a long-lived token; ha_vmid gets a snapshot before changes
     ha_url: str | None = None
     ha_token: str | None = None
@@ -80,6 +92,7 @@ def load(path: str | Path) -> Config:
     approvers = frozenset(int(i) for i in tg["approver_ids"])
     if not approvers:
         raise ValueError("telegram.approver_ids must list at least one Telegram user id")
+    state_db = Path(srv.get("state_db", "/var/lib/mcp-proxmox-secure/state.db"))
     return Config(
         listen_host=srv.get("host", "127.0.0.1"),
         listen_port=int(srv.get("port", 8765)),
@@ -87,14 +100,15 @@ def load(path: str | Path) -> Config:
         tls_key=srv.get("tls_key"),
         clients=clients,
         audit_log=Path(srv.get("audit_log", "/var/log/mcp-proxmox-secure/audit.jsonl")),
-        state_db=Path(srv.get("state_db", "/var/lib/mcp-proxmox-secure/state.db")),
+        state_db=state_db,
         pve_urls=[pve["url"]] if isinstance(pve["url"], str) else list(pve["url"]),
         pve_verify=pve.get("ca_bundle", True),
         pve_read_token=_secret(pve["read_token_file"]),
         pve_ops_token=_secret(pve["ops_token_file"]),
         ssh_read_key=ssh["read_key"],
         ssh_ops_key=ssh["ops_key"],
-        ssh_known_hosts=ssh["known_hosts"],
+        # ssh takes several files: the installer's, and the one lxc_pair writes
+        ssh_known_hosts=f"{ssh['known_hosts']} {state_db.with_name('paired-known-hosts')}",
         ssh_timeout=int(ssh.get("timeout", 60)),
         telegram_bot_token=_secret(tg["bot_token_file"]),
         telegram_chat_id=int(tg["chat_id"]),
@@ -104,6 +118,7 @@ def load(path: str | Path) -> Config:
         guests=guests,
         ssh_node_key=nodes.get("ssh_key"),
         nodes=dict(nodes.get("hosts", {})) if nodes.get("ssh_key") else {},
+        create=Create(**raw["create"]) if "create" in raw else None,
         ha_url=hass.get("url"),
         ha_token=_secret(hass["token_file"]) if hass.get("url") else None,
         ha_verify=hass.get("ca_bundle", True),
