@@ -2,7 +2,8 @@
 
 Two identities: the read key, pinned on the guest to mcp-guest-read, and the
 ops key, pinned to mcp-guest-ops and used only for approved actions. An optional
-third, the node key, is pinned on the Proxmox nodes to mcp-node-ops.
+third, the node key, is pinned on the Proxmox nodes to mcp-node-ops, and an
+optional fourth, the create key, to mcp-create-ops.
 """
 
 from __future__ import annotations
@@ -24,8 +25,9 @@ class Result:
 
 class SSH:
     def __init__(self, read_key: str, ops_key: str, known_hosts: str, timeout: int,
-                 node_key: str | None = None) -> None:  # fmt: skip
+                 node_key: str | None = None, create_key: str | None = None) -> None:  # fmt: skip
         self._node_key = node_key
+        self._create_key = create_key
         self._read_key = read_key
         self._ops_key = ops_key
         self._known_hosts = known_hosts
@@ -66,6 +68,15 @@ class SSH:
             if not _WORD.match(w):
                 raise ValueError(f"refusing to send {w!r} to the node dispatcher")
         return await self._run(self._argv(self._node_key, "root", host, " ".join(words)), self.timeout)
+
+    async def create(self, host: str, *words: str) -> Result:
+        """A verb of mcp-create-ops on a Proxmox node; pairing may install packages, so it gets more time."""
+        if self._create_key is None:
+            raise ValueError("LXC creation is not configured ([create] ssh_key)")
+        for w in words:
+            if not _WORD.match(w):
+                raise ValueError(f"refusing to send {w!r} to the node dispatcher")
+        return await self._run(self._argv(self._create_key, "root", host, " ".join(words)), 900)
 
     async def ops(self, host: str, command: str, timeout: int = 1800) -> Result:
         return await self._run(self._argv(self._ops_key, "mcp-ops", host, command), timeout)

@@ -32,7 +32,7 @@ fi
 repo=$(cd "$(dirname "$self")/.." && pwd)
 out='' server='' mcp_ip='' ct='' ct_ip='' ct_gw='' ct_bridge='' ct_storage='' ha='' replicate_to='' guests_arg='' ops_arg='' assume_yes=0
 tg_token_file='' tg_chat='' tg_approver='' reconfigure='' rotate_tokens=0
-add_guests=0 node_maint='' add_client='' homeassistant='' ha_token_file='' ha_vmid=''
+add_guests=0 node_maint='' create_lxc='' create_storage='' create_template_storage='' create_bridge='' add_client='' homeassistant='' ha_token_file='' ha_vmid=''
 tls_domain='' tls_cf_token_file='' tls_cf_zone=''
 
 usage() {
@@ -55,6 +55,11 @@ Options:
   --reconfigure telegram     ask the Telegram settings again, showing the current ones
   --node-maintenance yes|no  let the MCP upgrade Proxmox nodes, one at a time, after approval (default: ask;
                              keeps the current choice). Adds a root SSH key on every node, pinned to mcp-node-ops
+  --create-lxc yes|no        let the MCP create unprivileged LXC containers, after approval (default: ask on the first
+                             run; keeps the current choice). Widens the ops token and adds a root SSH key on every
+                             node, pinned to mcp-create-ops; see the README
+  --create-storage S, --create-template-storage S, --create-bridge BR
+                             the only storages (container disks, templates) and bridge it may use (default: ask)
   --add-client NAME          create a bearer token for one more MCP client (e.g. codex, n8n); it is shown once and
                              named in every approval message. Running it again for a NAME replaces its token
   --homeassistant URL|none   add Home Assistant OS through its REST API (e.g. http://192.0.2.30:8123), asking for
@@ -94,6 +99,10 @@ while (($#)); do
 	--rotate-tokens) rotate_tokens=1; shift ;;
 	--add-client) add_client=$2; shift 2 ;;
 	--node-maintenance) node_maint=$2; shift 2 ;;
+	--create-lxc) create_lxc=$2; shift 2 ;;
+	--create-storage) create_storage=$2; shift 2 ;;
+	--create-template-storage) create_template_storage=$2; shift 2 ;;
+	--create-bridge) create_bridge=$2; shift 2 ;;
 	--homeassistant) homeassistant=$2; shift 2 ;;
 	--ha-token-file) ha_token_file=$2; shift 2 ;;
 	--ha-vmid) ha_vmid=$2; shift 2 ;;
@@ -221,6 +230,17 @@ start_ct() {
 	die "LXC $ct is running but has no network: check its IP, gateway and bridge (pct config $ct)"
 }
 
+# What this node offers: active storages for a content type (ZFS first, it can be replicated), and bridges.
+list_storages() {
+	pvesh get "/nodes/$local_node/storage" --content "$1" --enabled 1 --output-format json |
+		json 'for (sort { ($b->{type} eq "zfspool") <=> ($a->{type} eq "zfspool") || $a->{storage} cmp $b->{storage} }
+			grep { $_->{active} } @{decode_json($_)}) { print "$_->{storage} ($_->{type})\n" }'
+}
+list_bridges() {
+	pvesh get "/nodes/$local_node/network" --type any_bridge --output-format json |
+		json 'print "$_->{iface}\n" for sort { $a->{iface} cmp $b->{iface} } @{decode_json($_)}'
+}
+
 # ---- where the server runs ----
 new_ct=0
 if [[ $server == lxc ]]; then
@@ -253,12 +273,9 @@ if [[ $server == lxc ]]; then
 		valid ct_ip "^$ipv4/([0-9]|[12][0-9]|3[0-2])\$" "an IPv4 address with its prefix length, e.g. 192.168.1.70/24" \
 			"Static IP of the new LXC, with prefix (e.g. 192.168.1.70/24)"
 		valid ct_gw "^$ipv4\$" "an IPv4 address, e.g. 192.168.1.1" "Gateway"
-		# offer only what exists on this node: active storages for container disks (ZFS first, it can be replicated)
-		mapfile -t storages < <(pvesh get "/nodes/$local_node/storage" --content rootdir --enabled 1 --output-format json |
-			json 'for (sort { ($b->{type} eq "zfspool") <=> ($a->{type} eq "zfspool") || $a->{storage} cmp $b->{storage} }
-				grep { $_->{active} } @{decode_json($_)}) { print "$_->{storage} ($_->{type})\n" }')
-		mapfile -t bridges < <(pvesh get "/nodes/$local_node/network" --type any_bridge --output-format json |
-			json 'print "$_->{iface}\n" for sort { $a->{iface} cmp $b->{iface} } @{decode_json($_)}')
+		# offer only what exists on this node
+		mapfile -t storages < <(list_storages rootdir)
+		mapfile -t bridges < <(list_bridges)
 		((${#storages[@]})) || die "no active storage for container disks on $local_node"
 		((${#bridges[@]})) || die "no network bridge on $local_node"
 		names=$(printf '%s\n' "${storages[@]%% *}" | paste -sd'|')
@@ -428,6 +445,34 @@ install -d -m 0700 "$out" "$out/secrets" "$out/ssh"
 for k in mcp-read mcp-ops; do
 	[[ -f $out/ssh/$k ]] || ssh-keygen -q -t ed25519 -N '' -C "$k" -f "$out/ssh/$k"
 done
+# ---- LXC creation (opt-in): asked on the first run; later runs keep the choice unless a flag changes it ----
+cur_create() { sed -n '/^\[create\]$/,/^$/s/^'"$1"' = "\(.*\)"$/\1/p' "$out/config.toml" 2>/dev/null || true; }
+create_clean=$([[ $create_lxc != no && -z $(cur_create storage) ]] || echo 1) # asked to turn it off, or it was on
+if [[ -z $create_lxc ]]; then
+	create_lxc=no
+	[[ -z $(cur_create storage) ]] || create_lxc=yes
+	[[ -f $out/config.toml ]] || ask "Let the MCP create unprivileged LXC containers, only after Telegram approval? It widens its API token and adds a root SSH key on every node that can only run mcp-create-ops (yes/no)" create_lxc "$create_lxc"
+fi
+valid create_lxc '^(yes|no)$' "yes or no" "LXC creation (yes/no)"
+if [[ $create_lxc == yes ]]; then
+	one_of() { # one_of <var> <prompt> <choices...>: no silent default, the answer becomes a permission
+		local names; names=$(printf '%s\n' "${@:3}" | paste -sd'|')
+		[[ -n $names ]] || die "nothing on $local_node to choose for: $2"
+		valid "$1" "^(${names//./\\.})\$" "one of: ${names//|/, }" "$2" "$3"
+	}
+	create_storage=${create_storage:-$(cur_create storage)}
+	create_template_storage=${create_template_storage:-$(cur_create template_storage)}
+	create_bridge=${create_bridge:-$(cur_create bridge)}
+	mapfile -t choices < <(list_storages rootdir | cut -d' ' -f1)
+	one_of create_storage "Storage for the disks of new containers" "${choices[@]}"
+	mapfile -t choices < <(list_storages vztmpl | cut -d' ' -f1)
+	one_of create_template_storage "Storage for container templates" "${choices[@]}"
+	mapfile -t choices < <(list_bridges)
+	one_of create_bridge "Network bridge of new containers" "${choices[@]}"
+	export MCP_CREATE_STORAGE=$create_storage MCP_CREATE_TEMPLATE_STORAGE=$create_template_storage MCP_CREATE_BRIDGE=$create_bridge
+else
+	unset MCP_CREATE_STORAGE MCP_CREATE_TEMPLATE_STORAGE MCP_CREATE_BRIDGE
+fi
 # Every run: creates what is missing and brings the roles and ACLs up to date (new versions may add
 # privileges, e.g. VM.Replicate). Existing tokens are kept.
 say "Proxmox user, roles and API tokens"
@@ -486,6 +531,33 @@ for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do
 		on_node "$n" bash -c "$setup" || echo "   could not remove it from $n: delete the line ending in mcp-node in /root/.ssh/authorized_keys" >&2
 	fi
 done
+
+# ---- LXC creation: a root key on the nodes that can only run mcp-create-ops ----
+if [[ $create_lxc == yes ]]; then
+	[[ -f $out/ssh/mcp-create ]] || ssh-keygen -q -t ed25519 -N '' -C mcp-create -f "$out/ssh/mcp-create"
+	stage=$(mktemp -d)
+	cp "$repo/pve/mcp-create-ops" "$repo"/guest/{install-guest.sh,mcp-guest-read,mcp-guest-ops} "$out"/ssh/mcp-{read,ops}.pub "$stage"
+	echo "$mcp_ip" >"$stage/from"
+	key_line="command=\"/usr/local/sbin/mcp-create-ops\",restrict,from=\"$mcp_ip\" $(cat "$out/ssh/mcp-create.pub")"
+fi
+lib=$root/usr/local/lib/mcp-create
+for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do
+	setup="touch $root/root/.ssh/authorized_keys && sed -i --follow-symlinks '/ mcp-create\$/d' $root/root/.ssh/authorized_keys"
+	if [[ $create_lxc == yes ]]; then
+		say "node $n: installing mcp-create-ops"
+		setup+=" && rm -rf $lib && mkdir -p $lib && tar -xz --no-same-owner -C $lib && chmod 0755 $lib"
+		setup+=" && install -m 0755 $lib/mcp-create-ops $root/usr/local/sbin/mcp-create-ops && echo '$key_line' >>$root/root/.ssh/authorized_keys"
+		tar -C "$stage" -cz . | on_node "$n" bash -c "$setup" || die "could not set up LXC creation on $n"
+		hostkey=$(on_node "$n" cat "$root/etc/ssh/ssh_host_ed25519_key.pub" | awk '{print $1, $2}')
+		[[ -n $hostkey ]] || die "could not read the SSH host key of node $n"
+		known_host "${node_ip[$n]}" "$hostkey"
+	elif [[ -n $create_clean ]]; then
+		say "node $n: removing the mcp-create key"
+		on_node "$n" bash -c "$setup && rm -rf $lib $root/usr/local/sbin/mcp-create-ops" ||
+			echo "   could not remove it from $n: delete the line ending in mcp-create in /root/.ssh/authorized_keys" >&2
+	fi
+done
+[[ $create_lxc == no ]] || rm -rf "$stage"
 
 # ---- guest side ----
 guest_script=$(
@@ -581,6 +653,12 @@ fi
 	echo "# --- guests (generated by install.sh) ---"
 	if [[ $node_maint == yes ]]; then
 		printf '[nodes]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-node"\n\n[nodes.hosts]\n'
+		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
+		echo
+	fi
+	if [[ $create_lxc == yes ]]; then
+		printf '[create]\nssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-create"\n'
+		printf 'storage = "%s"\ntemplate_storage = "%s"\nbridge = "%s"\n\n[create.hosts]\n' "$create_storage" "$create_template_storage" "$create_bridge"
 		for n in $(printf '%s\n' "${!node_ip[@]}" | sort); do printf '%s = "%s"\n' "$n" "${node_ip[$n]}"; done
 		echo
 	fi

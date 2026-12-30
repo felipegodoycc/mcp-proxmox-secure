@@ -42,7 +42,14 @@ def main(argv: list[str] | None = None) -> int:
     ops = Ops(
         cfg,
         PVE(cfg.pve_urls, cfg.pve_read_token, cfg.pve_ops_token, cfg.pve_verify),
-        SSH(cfg.ssh_read_key, cfg.ssh_ops_key, cfg.ssh_known_hosts, cfg.ssh_timeout, cfg.ssh_node_key),
+        SSH(
+            cfg.ssh_read_key,
+            cfg.ssh_ops_key,
+            cfg.ssh_known_hosts,
+            cfg.ssh_timeout,
+            cfg.ssh_node_key,
+            cfg.create.ssh_key if cfg.create else None,
+        ),
         Store(cfg.state_db),
         Telegram(cfg.telegram_bot_token, cfg.telegram_chat_id, cfg.telegram_approvers),
         Audit(cfg.audit_log),

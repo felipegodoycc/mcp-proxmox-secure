@@ -4,13 +4,15 @@ Levels:
   0 read     - cluster state and fixed diagnostics inside guests; no approval.
   1 low      - start a stopped guest, take a snapshot; no approval, audited.
   2 impact   - restart services or containers, upgrade packages, run a command,
-               shut down, reboot or roll back a guest. These only queue the
-               action; it runs after a person approves it in Telegram, and
-               SSH actions take a snapshot first. mcp_update reinstalls and restarts this server.
+               shut down, reboot or roll back a guest. These run only
+               after a person approves them in Telegram, and SSH actions
+               take a snapshot first. mcp_update reinstalls and restarts this server.
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
   3 cluster  - planned power-off of the whole cluster: stop every HA resource (saving
                its state), shut down all nodes; restore the saved HA states after power-on.
+  lxc_*      - optional: download a template, create an unprivileged LXC in the pool
+               mcp-created and pair it, each after approval.
   ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
                list of actions after approval with a snapshot of its VM first.
 Nothing here deletes guests, disks or storage, or changes firewall,
@@ -23,6 +25,7 @@ import asyncio
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -46,7 +49,7 @@ from starlette.routing import Mount
 
 from . import __version__, approvals
 from .approvals import Action, Store, Telegram
-from .config import Config
+from .config import Config, Guest
 from .ha import HA, HAError
 from .pve import PVE, PVEError
 from .redact import redact
@@ -65,6 +68,7 @@ UNIT = re.compile(r"^[A-Za-z0-9@_.:][A-Za-z0-9@_.:-]{0,127}$")
 CONTAINER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SNAPSHOT = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,39}$")
 AUTO_SNAPSHOT_PREFIX = "mcpauto-"
+CREATE_POOL = "mcp-created"  # also in pve/mcp-create-ops and pve/setup-pve-token.sh
 
 Lines = Annotated[int, Field(ge=1, le=2000, description="How many lines, newest last (1-2000).")]
 Reason = Annotated[str, Field(min_length=5, max_length=500, description="Why this is needed; shown to the approver.")]
@@ -87,9 +91,10 @@ INSTRUCTIONS = """\
 Operate a Proxmox VE cluster and the services inside its LXC containers and VMs.
 For Home Assistant OS, when the ha_* tools are present, use them instead of SSH.
 Read tools run immediately. Tools that change something (restarts, upgrades,
-commands, power, rollback) do not run immediately: they return an action id and
-wait for a human to approve them in Telegram. Check the outcome with
-action_status. Never try to work around an approval or a refusal. Prefer
+commands, power, rollback) require human approval in Telegram. The call waits up
+to 60 seconds for approval and execution. If still pending or running, check
+action_status with the returned id and do not request the action again.
+Never try to work around an approval or a refusal. Prefer
 reading logs and status before proposing a change. In explanation, say plainly
 what the action will do and what it interrupts; in reason, why it is needed. The
 approver reads both, in the user's language. Do not read secrets or configuration files with
@@ -164,6 +169,15 @@ class Ops:
                  ha: HA | None = None) -> None:  # fmt: skip
         self.cfg, self.pve, self.ssh, self.store, self.tg, self.audit = cfg, pve, ssh, store, telegram, audit
         self.ha = ha
+        # Guests paired by lxc_pair. The configuration is read-only for this service, so they live next to
+        # the state database; a guest the installer paired (in the configuration) wins.
+        self.paired: dict[str, dict[str, str]] = {}
+        self.static_guests = frozenset(cfg.guests)
+        if self.paired_file.exists():
+            self.paired = json.loads(self.paired_file.read_text(encoding="utf-8"))
+        for vmid, g in self.paired.items():
+            cfg.guests.setdefault(int(vmid), Guest(int(vmid), g["host"]))
+        self.approval_wait_s, self.approval_poll_s = 60, 1  # wait for approval and execution
         self.node_poll_s, self.node_poll_max = 60, 180  # watch a node cycle for up to 3 hours
         self.ha_stop_poll_s, self.ha_stop_timeout_s = 5, 900  # cluster_shutdown: wait for HA guests to stop
         self.hostname = socket.gethostname()  # finds this server's own guest (the installer names it)
@@ -252,9 +266,36 @@ class Ops:
         except Exception as e:
             self.store.finish(a.id, approvals.FAILED, f"could not send the approval request: {e}", approvals.PENDING)
             raise ToolError(f"could not send the approval request to Telegram: {e}") from e
+        deadline = time.monotonic() + self.approval_wait_s
+        try:
+            await ctx.report_progress(
+                0,
+                message=f"Action {a.id} is waiting for human approval in Telegram. Nothing has run yet. "
+                f"This call waits up to {self.approval_wait_s} s for approval and execution.",
+            )
+        except Exception:
+            log.exception("could not report progress for action %s", a.id)
+
+        while True:
+            current = self.store.get(a.id)
+            if current is None:
+                raise ToolError("unknown action id")
+            if current.status not in (approvals.PENDING, approvals.RUNNING):
+                by = f" by {current.approver}" if current.approver else ""
+                return f"Action {a.id}: {current.status}{by}\n{current.result or ''}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(self.approval_poll_s, remaining))
+
+        state = "Approved and still running."
+        if current.status == approvals.PENDING:
+            state = (
+                f"Still waiting for approval in Telegram. Expires in {ttl} min from the request. Nothing has run yet."
+            )
         return (
-            f"Action {a.id} is waiting for human approval in Telegram (expires in {ttl} min). "
-            f"Nothing has run yet. Call action_status with this id to see the outcome."
+            f"Action {a.id}: wait ended after {self.approval_wait_s} s. {state} "
+            "This call no longer waits. Check manually with action_status. Do not request it again."
         )
 
     async def decide(self, action_id: str, approved: bool, approver: str, message_id: int | None = None) -> None:
@@ -335,7 +376,89 @@ class Ops:
             self._messages.get(action_id),
         )
 
+    @property
+    def paired_file(self) -> Path:
+        return self.cfg.state_db.with_name("paired-guests.json")
+
+    def set_paired(self, vmid: int, host: str | None = None, hostkey: str = "") -> None:
+        """Remember the address and SSH host key of a guest paired by lxc_pair; without host, forget it."""
+        if host is None:
+            if self.paired.pop(str(vmid), None) is None:
+                return
+            self.cfg.guests.pop(vmid, None)
+        else:
+            self.paired[str(vmid)] = {"host": host, "hostkey": hostkey}
+            self.cfg.guests[vmid] = Guest(vmid, host)
+        hosts = "".join(f"{g['host']} {g['hostkey']}\n" for g in self.paired.values())
+        for path, text in (
+            (self.cfg.state_db.with_name("paired-known-hosts"), hosts),
+            (self.paired_file, json.dumps(self.paired, indent=1)),
+        ):
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+
+    async def finished(self, upid: str) -> str:
+        """Wait for a Proxmox task that must succeed."""
+        status = (await self.pve.wait_task(upid, 1800)).get("exitstatus") or "unknown"
+        if status != "OK" and not status.startswith("WARNINGS"):
+            raise PVEError(f"task {upid}: {status}")
+        return status
+
+    async def create_cmd(self, node: str, *words: str) -> str:
+        assert self.cfg.create is not None
+        res = await self.ssh.create(self.cfg.create.hosts[node], *words)
+        if res.exit_code != 0:
+            raise RuntimeError(f"mcp-create-ops on {node}: exit code {res.exit_code}: {redact(res.output).strip()}")
+        return res.output
+
+    async def create_lxc(self, a: Action) -> str:
+        p = a.params
+        node, vmid = p["node"], a.vmid
+        # Proxmox itself refuses a VMID in use: "force" and "restore", the only way around it, are never sent
+        status = await self.finished(await self.pve.post(f"/nodes/{node}/lxc", **p["data"]))
+        lines = [f"container {vmid} created on {node} ({status})"]
+        try:
+            self.set_paired(vmid)  # forget an earlier guest with this VMID
+            if p["keyctl"]:
+                lines.append((await self.create_cmd(node, "keyctl", str(vmid))).strip())
+            if p["start"]:
+                await self.finished(await self.pve.post(f"/nodes/{node}/lxc/{vmid}/status/start"))
+                lines.append("started; use lxc_pair so the guest_* tools work inside it")
+        except Exception as e:
+            lines.append(f"{e}\nThe container exists: do not create it again. A person can finish the failed step")
+            if p["keyctl"]:
+                lines.append(f"(keyctl, as root on {node}, if guest_config does not show it: pct set {vmid} --features"
+                             f" {'nesting=1,' if 'features' in p['data'] else ''}keyctl=1)")  # fmt: skip
+            return "FAILED: " + "\n".join(lines)
+        return "\n".join(lines)
+
+    async def pair_lxc(self, a: Action) -> str:
+        node = (await self.pve.guest(a.vmid))["node"]
+        out = await self.create_cmd(node, "pair", str(a.vmid), a.params["access"])
+        m = re.fullmatch(r"paired (\S+) (ssh-ed25519 [A-Za-z0-9+/=]{20,200})", (out.strip().splitlines() or [""])[-1])
+        if m is None:
+            return f"FAILED: unexpected answer from mcp-create-ops: {redact(out)[-500:]}"
+        host = str(ipaddress.ip_address(m[1]))
+        # its address comes from inside the container: never let it take over another guest's
+        taken = next((g.vmid for g in self.cfg.guests.values() if g.host == host and g.vmid != a.vmid), None)
+        nodes = self.cfg.create.hosts if self.cfg.create else {}
+        if taken is not None or host in nodes.values():
+            return f"FAILED: {host} already belongs to {f'guest {taken}' if taken else 'a node'} in this server's list"
+        self.set_paired(a.vmid, host, m[2])
+        return f"paired {a.vmid} at {host} (access: {a.params['access']}); the guest_* tools work now"
+
     async def execute(self, a: Action) -> str:
+        if a.kind == "lxc_template_download":
+            p = a.params
+            await self.finished(
+                await self.pve.post(f"/nodes/{p['node']}/aplinfo", storage=p["storage"], template=p["template"])
+            )
+            return f"template {p['template']} downloaded to {p['storage']} on {p['node']}"
+        if a.kind == "lxc_create":
+            return await self.create_lxc(a)
+        if a.kind == "lxc_pair":
+            return await self.pair_lxc(a)
         if a.kind == "mcp_update":
             ref = a.params["ref"]
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=UPDATE_DIR, delete=False) as tmp:
@@ -1223,9 +1346,192 @@ def build(ops: Ops) -> MCPServer:
         return dump({"id": a.id, "status": a.status, "vmid": a.vmid, "kind": a.kind, "params": a.params,
                      "approver": a.approver, "result": a.result})  # fmt: skip
 
+    if ops.cfg.create is not None:
+        lxc_tools(mcp, ops)
     if ops.ha is not None:
         ha_tools(mcp, ops)
     return mcp
+
+
+Template = Annotated[
+    str,
+    Field(
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,200}\.tar\.(zst|gz|xz)$",
+        description="Template file name from lxc_create_options, e.g. debian-13-standard_13.1-2_amd64.tar.zst.",
+    ),
+]
+
+
+def lxc_tools(mcp: MCPServer, ops: Ops) -> None:
+    """Create unprivileged LXC containers, on the storages and bridge the installer granted, after approval."""
+    cfg, pve = ops.cfg.create, ops.pve
+    assert cfg is not None
+
+    async def get(path: str, **params: Any) -> Any:
+        try:
+            return await pve.get(path, **params)
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+
+    async def downloaded(node: str) -> list[str]:
+        if node not in cfg.hosts:
+            raise ToolError(f"{node} is not set up for LXC creation; nodes: {', '.join(sorted(cfg.hosts))}")
+        prefix = f"{cfg.template_storage}:vztmpl/"
+        rows = await get(f"/nodes/{node}/storage/{cfg.template_storage}/content")
+        return sorted(r["volid"].removeprefix(prefix) for r in rows if r.get("volid", "").startswith(prefix))
+
+    async def available(node: str) -> dict[str, dict[str, Any]]:
+        """Proxmox's own index, system images only (no third-party appliances)."""
+        return {t["template"]: t for t in await get(f"/nodes/{node}/aplinfo") if t.get("section") == "system"}
+
+    async def disk_space(node: str) -> str:
+        s = next((s for s in await get(f"/nodes/{node}/storage") if s.get("storage") == cfg.storage), None)
+        if s is None or not s.get("active"):
+            raise ToolError(f"storage {cfg.storage} is not active on {node}")
+        return f"{s.get('avail', 0) / 1024**3:.1f} GiB free"
+
+    @mcp.tool(annotations=READ)
+    async def lxc_create_options(ctx: Context, node: Node) -> str:
+        """What lxc_create can use on a node: next free VMID, templates (downloaded and available), storage, bridge."""
+        have = await downloaded(node)
+        index = await available(node)
+        data = {
+            "next_free_vmid": int(await get("/cluster/nextid")),
+            "disk_storage": f"{cfg.storage} ({await disk_space(node)})",
+            "bridge": cfg.bridge,
+            "templates_downloaded": have,
+            "templates_available": sorted(t for t in index if t not in have),
+        }
+        ops.audit.write(client=ops.client(ctx), tool="lxc_create_options", level=0, node=node)
+        return json.dumps(data, indent=1)
+
+    @mcp.tool(annotations=IMPACT)
+    async def lxc_template_download(
+        ctx: Context, node: Node, template: Template, explanation: Explanation, reason: Reason
+    ) -> str:
+        """Request the download of a container template listed by lxc_create_options. Needs human approval."""
+        if template in await downloaded(node):
+            raise ToolError(f"{template} is already on {cfg.template_storage} of {node}")
+        entry = (await available(node)).get(template)
+        if entry is None:
+            raise ToolError(f"{template} is not in the Proxmox template index of {node}; see lxc_create_options")
+        params = {"node": node, "storage": cfg.template_storage, "template": template}
+        return await ops.request(
+            ctx, "lxc_template_download", 0, "lxc_template_download", params, reason, "download a container template",
+            target=f"node {node} · storage {cfg.template_storage}", code=f"{template}\n{entry.get('location', '')}",
+            explanation=explanation, fixed="The node downloads it from the Proxmox index and verifies its checksum."
+            " It uses some disk space; no guest changes.")  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def lxc_create(
+        ctx: Context,
+        node: Node,
+        vmid: Vmid,
+        hostname: Annotated[str, Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")],
+        template: Template,
+        explanation: Explanation,
+        reason: Reason,
+        cores: Annotated[int, Field(ge=1, le=128)] = 1,
+        memory: Annotated[int, Field(ge=64, le=1_048_576, description="RAM in MB.")] = 512,
+        swap: Annotated[int, Field(ge=0, le=1_048_576, description="Swap in MB.")] = 512,
+        disk: Annotated[int, Field(ge=1, le=8192, description="Root disk in GB.")] = 8,
+        ip: Annotated[str, Field(max_length=18, description='"dhcp", or IPv4 with prefix: 192.0.2.7/24.')] = "dhcp",
+        gateway: Annotated[str | None, Field(max_length=15, description="IPv4 gateway, with a static ip.")] = None,
+        timezone: Annotated[
+            str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_+-]{0,31}(/[A-Za-z0-9_+-]{1,31}){0,2}$",
+                       description='"host" (same as the node) or a zone such as Europe/Madrid.'),
+        ] = "host",
+        onboot: Annotated[bool, Field(description="Start it when the node boots.")] = False,
+        start: Annotated[bool, Field(description="Start it once created.")] = True,
+        nesting: Annotated[bool, Field(description="Needed by recent systemd (Debian 13) and by Docker.")] = True,
+        keyctl: Annotated[bool, Field(description="Needed by Docker in an unprivileged container.")] = False,
+    ) -> str:  # fmt: skip
+        """Request a new unprivileged LXC container. Never overwrites a VMID. Needs human approval.
+
+        The template must be downloaded on that node (lxc_create_options, lxc_template_download).
+        There is no root password: use lxc_pair afterwards so the guest_* tools work inside it.
+        """
+        net = f"name=eth0,bridge={cfg.bridge},ip=dhcp"
+        if ip != "dhcp":
+            try:
+                iface = ipaddress.IPv4Interface(ip)
+                gw = ipaddress.IPv4Address(gateway) if gateway else None
+            except ValueError as e:
+                raise ToolError(f"invalid address: {e}") from e
+            reserved = (iface.network.network_address, iface.network.broadcast_address)
+            if "/" not in ip or iface.network.prefixlen > 30 or iface.ip in reserved:
+                raise ToolError("ip must be a host address with its prefix length, e.g. 192.0.2.7/24")
+            if gw is not None and (gw not in iface.network or gw in (iface.ip, *reserved)):
+                raise ToolError(f"gateway {gw} is not another address of {iface.network}")
+            net = f"name=eth0,bridge={cfg.bridge},ip={iface}" + (f",gw={gw}" if gw else "")
+        elif gateway:
+            raise ToolError("gateway only goes with a static ip")
+        if vmid in ops.static_guests:
+            raise ToolError(f"{vmid} is still in this server's configuration from an earlier guest; use another VMID")
+        if template not in await downloaded(node):
+            raise ToolError(f"{template} is not on {cfg.template_storage} of {node}; use lxc_template_download first")
+        await get("/cluster/nextid", vmid=vmid)  # fails if the VMID is in use
+        if hostname in {g.get("name") for g in await get("/cluster/resources", type="vm")}:
+            raise ToolError(f"a guest named {hostname} already exists")
+        data: dict[str, Any] = {
+            "vmid": vmid,
+            "hostname": hostname,
+            "ostemplate": f"{cfg.template_storage}:vztmpl/{template}",
+            "unprivileged": 1,
+            "pool": CREATE_POOL,
+            "cores": cores,
+            "memory": memory,
+            "swap": swap,
+            "rootfs": f"{cfg.storage}:{disk}",
+            "net0": net,
+            "timezone": timezone,
+            "onboot": int(onboot),
+            **({"features": "nesting=1"} if nesting else {}),
+        }
+        params = {"node": node, "data": data, "keyctl": keyctl, "start": start}
+        shown = {**data, "keyctl": int(keyctl), "start": int(start)}
+        space = await disk_space(node)
+        fixed = f"Creates a new unprivileged container with a {disk} GB disk on {cfg.storage} ({space})."
+        fixed += " Existing guests are not touched; it is refused if the VMID is taken."
+        if keyctl:
+            fixed += " keyctl is set by root on the node through mcp-create-ops: it exposes the kernel's keyring calls."
+        return await ops.request(ctx, "lxc_create", vmid, "lxc_create", params, reason, f"create LXC {vmid}",
+                                 target=f"new CT {vmid} · {hostname} · on {node}", code=json.dumps(shown, indent=1),
+                                 explanation=explanation, fixed=fixed)  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def lxc_pair(
+        ctx: Context,
+        vmid: Vmid,
+        access: Annotated[
+            Literal["read", "ops"], Field(description='"read": diagnostics; "ops": also approved changes, as root.')
+        ],
+        explanation: Explanation,
+        reason: Reason,
+    ) -> str:
+        """Request pairing of a running container made by lxc_create, so the guest_* tools work inside it.
+
+        Needs human approval. Debian or Ubuntu only. Run it again if the container's address changes.
+        Any other guest is paired with the installer, by a person.
+        """
+        try:
+            g = await pve.guest(vmid)
+        except PVEError as e:
+            raise ToolError(str(e)) from e
+        if g.get("pool") != CREATE_POOL or g["type"] != "lxc":
+            raise ToolError(f"{vmid} was not created by lxc_create; pair it with the installer (--add-guests)")
+        if vmid in ops.static_guests:
+            raise ToolError(f"{vmid} was paired by the installer; use the installer to change it")
+        if g["node"] not in cfg.hosts:
+            raise ToolError(f"{g['node']} is not set up for LXC creation; re-run the installer")
+        if g.get("status") != "running":
+            raise ToolError(f"{vmid} is not running; start it with guest_start first")
+        fixed = "Installs sudo and the SSH server if missing, and the MCP's locked-down user mcp-read (diagnostics)."
+        if access == "ops":
+            fixed += " Also mcp-ops: root in this container, which the server uses only after an approval."
+        return await ops.request(ctx, "lxc_pair", vmid, "lxc_pair", {"access": access}, reason,
+                                 f"pair the container (access: {access})", explanation=explanation,
+                                 fixed=fixed)  # fmt: skip
 
 
 APP_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")

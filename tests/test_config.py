@@ -7,6 +7,13 @@ from mcp_proxmox_secure import config
 EXAMPLE = Path(__file__).parent.parent / "config.example.toml"
 
 
+def uncomment(text: str, section: str) -> str:
+    """Turn on one optional section of the example: from its header to the next blank line."""
+    before, block = text.split(f"# [{section}]", 1)
+    block, after = block.split("\n\n", 1)
+    return f"{before}[{section}]{block.replace(chr(10) + '# ', chr(10))}\n\n{after}"
+
+
 def test_example_config_loads(tmp_path: Path) -> None:
     text = EXAMPLE.read_text().replace("/etc/mcp-proxmox-secure/secrets", str(tmp_path))
     text = text.replace('# claude-code = "<sha256 hex>"', f'claude-code = "{"a" * 64}"')
@@ -20,15 +27,19 @@ def test_example_config_loads(tmp_path: Path) -> None:
     assert cfg.telegram_approvers == frozenset({123456789})
     assert cfg.nodes == {} and cfg.ssh_node_key is None  # node maintenance is off unless configured
 
-    for line in ("# [nodes]", "# ssh_key", "# [nodes.hosts]", "# node1"):
-        text = text.replace(line, line[2:])
+    assert cfg.create is None  # and so is LXC creation
+
+    text = uncomment(text, "nodes")
     path.write_text(text)
     cfg = config.load(path)
     assert cfg.nodes == {"node1": "192.0.2.10"} and cfg.ssh_node_key == "/etc/mcp-proxmox-secure/ssh/mcp-node"
     assert cfg.ha_url is None and cfg.ha_token is None  # Home Assistant is off unless configured
 
-    for line in ("# [homeassistant]", "# url", "# token_file", "# vmid"):
-        text = text.replace(line, line[2:])
+    path.write_text(uncomment(text, "create"))
+    create = config.load(path).create
+    assert create is not None and create.storage == "local-zfs" and create.hosts == {"node1": "192.0.2.10"}
+
+    text = uncomment(text, "homeassistant")
     (tmp_path / "homeassistant-token").write_text("ha-secret\n")
     path.write_text(text)
     cfg = config.load(path)

@@ -8,6 +8,8 @@
 #   ops token: guest operations and HA rules and states (Sys.Console on / without propagation),
 #               and node shutdown for cluster_shutdown (Sys.PowerMgmt on /nodes, role MCPPower);
 #               run again to update roles and ACLs; existing tokens are kept.
+#   LXC creation (optional, off unless the three variables are set; without them its ACLs are removed):
+#               MCP_CREATE_STORAGE (container disks), MCP_CREATE_TEMPLATE_STORAGE and MCP_CREATE_BRIDGE.
 set -euo pipefail
 expire_days=${EXPIRE_DAYS:-180}
 expire=$(($(date +%s) + expire_days * 86400))
@@ -23,7 +25,8 @@ pveum acl modify / -user mcp@pve -role MCPRead
 pveum acl modify /vms -user mcp@pve -role MCPRead,MCPOps
 # the ops token is privilege-separated: Sys.Console must be on the user too for cluster_ha_rule_set
 pveum acl modify / -user mcp@pve -role MCPHARules -propagate 0
-pveum acl modify /nodes -user mcp@pve -role MCPPower
+# a role on a deeper path replaces the inherited ones, so /nodes must repeat MCPRead or node reads get 403
+pveum acl modify /nodes -user mcp@pve -role MCPRead,MCPPower
 
 for t in read ops; do
 	if pveum user token list mcp@pve --output-format json | grep -q "\"tokenid\":\"$t\""; then
@@ -47,4 +50,26 @@ pveum acl modify / -token 'mcp@pve!ops' -role MCPHARules -propagate 0
 pveum acl modify /nodes -token 'mcp@pve!ops' -role MCPPower
 # storage_content: Proxmox lists guest disks only with Datastore.Audit on the storage and VM.Config.Disk on the guest
 pveum acl modify /storage -token 'mcp@pve!ops' -role MCPRead
+
+# ---- LXC creation (optional) ----
+# Start from nothing each run, so turning it off or changing a storage leaves no privilege behind.
+pveum acl list --output-format json |
+	perl -MJSON::PP -0777 -ne 'for (@{decode_json($_)}) { print "$_->{path} -$_->{type} $_->{ugid} $_->{roleid}\n" if $_->{roleid} =~ /^MCPCreate/ && $_->{ugid} =~ /^mcp\@pve/ }' |
+	while read -r path kind id role; do pveum acl delete "$path" "$kind" "$id" -role "$role" </dev/null; done
+if [[ -n ${MCP_CREATE_STORAGE:-} && -n ${MCP_CREATE_TEMPLATE_STORAGE:-} && -n ${MCP_CREATE_BRIDGE:-} ]]; then
+	role MCPCreateCT "VM.Allocate"
+	role MCPCreateDisk "Datastore.AllocateSpace"
+	role MCPCreateTemplate "Datastore.AllocateTemplate"
+	role MCPCreateNet "SDN.Use"
+	# VM.Allocate also allows destroying: on this pool it only reaches containers created here, never /vms
+	pveum pool add mcp-created --comment "Containers created by mcp-proxmox-secure" 2>/dev/null || true
+	grant() { # MCPRead again: a deeper path replaces the inherited roles
+		pveum acl modify "$1" -user mcp@pve -role "MCPRead,$2"
+		pveum acl modify "$1" -token 'mcp@pve!ops' -role "MCPRead,$2"
+	}
+	grant /pool/mcp-created MCPCreateCT
+	grant "/storage/$MCP_CREATE_STORAGE" MCPCreateDisk
+	grant "/storage/$MCP_CREATE_TEMPLATE_STORAGE" MCPCreateTemplate
+	grant "/sdn/zones/localnetwork/$MCP_CREATE_BRIDGE" MCPCreateNet
+fi
 echo "Token file format: mcp@pve!read=<secret> (one line)"

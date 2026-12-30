@@ -32,6 +32,7 @@ esac""",
     "pveum": r"""
 echo "pveum $*" >>"$LOG"
 case "$*" in
+"acl list"*) cat "$STATE/acl.json" 2>/dev/null || echo '[]' ;;
 *"token list"*) printf '['
   for t in read ops; do [[ -f $STATE/tok-$t ]] && printf '{"tokenid":"%s"},' "$t"; done
   echo '{}]' ;;
@@ -337,7 +338,7 @@ def test_asks_again_for_an_ip_without_prefix(env, tmp_path):
     token = tmp_path / "tg"
     token.write_text("123:abc\n")
     master, slave = pty.openpty()
-    os.write(master, b"192.0.2.70\n192.0.2.70/24\n\n")  # last: node maintenance, default no
+    os.write(master, b"192.0.2.70\n192.0.2.70/24\n\n\n")  # last: LXC creation and node maintenance, default no
     r = subprocess.run(
         [
             str(REPO / "pve/install.sh"),
@@ -500,7 +501,7 @@ def test_vm_without_agent_rebooted_on_request_is_paired(env, tmp_path):
     token = tmp_path / "tg"
     token.write_text("123:abc\n")
     master, slave = pty.openpty()
-    os.write(master, b"yes\nyes\n\n")  # agent option, reboot, node maintenance (default no)
+    os.write(master, b"yes\nyes\n\n\n")  # agent option, reboot, LXC creation and node maintenance (default no)
     r = subprocess.run(
         [
             *CMD_NONE,
@@ -654,6 +655,74 @@ def test_node_maintenance_is_opt_in_and_can_be_removed(env, tmp_path):
     assert "nodes" not in tomllib.loads((out / "config.toml").read_text())
 
 
+def test_lxc_creation_is_opt_in_kept_and_removable(env, tmp_path):
+    out, root = tmp_path / "cfg", tmp_path / "noderoot"
+    for d in ("root/.ssh", "usr/local/sbin", "usr/local/lib", "etc/ssh"):
+        (root / d).mkdir(parents=True)
+    (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAnode root@node\n")
+    keys = root / "root/.ssh/authorized_keys"
+    keys.write_text("ssh-rsa AAAAother root@nodo2\n")
+    env = {**env, "MCP_NODE_ROOT": str(root)}
+    log = Path(env["LOG"])
+    where = ["--create-storage", "tank", "--create-template-storage", "local", "--create-bridge", "vmbr0"]
+
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert "MCPCreate" not in log.read_text() and "mcp-create" not in keys.read_text()  # off unless asked
+
+    r = run(env, out, "--guests", "none", "--create-lxc", "yes")
+    assert r.returncode != 0 and "--create-storage must be one of: tank, local" in r.stderr  # no silent default
+    assert "MCPCreate" not in log.read_text()
+
+    r = run(env, out, "--guests", "none", "--create-lxc", "yes", *where)
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text()
+    for path, role in (
+        ("/pool/mcp-created", "MCPCreateCT"),
+        ("/storage/tank", "MCPCreateDisk"),
+        ("/storage/local", "MCPCreateTemplate"),
+        ("/sdn/zones/localnetwork/vmbr0", "MCPCreateNet"),
+    ):
+        # both: the token is privilege-separated; MCPRead again: a deeper path replaces inherited roles
+        assert f"acl modify {path} -user mcp@pve -role MCPRead,{role}" in calls
+        assert f"acl modify {path} -token mcp@pve!ops -role MCPRead,{role}" in calls
+    assert "role add MCPCreateCT -privs VM.Allocate" in calls
+    assert "VM.Allocate" not in next(line for line in calls.splitlines() if "role add MCPOps" in line)
+    lines = keys.read_text().splitlines()
+    assert lines[0] == "ssh-rsa AAAAother root@nodo2" and len(lines) == 2
+    assert lines[1].startswith('command="/usr/local/sbin/mcp-create-ops",restrict,from="192.0.2.70" ssh-ed25519 ')
+    assert os.access(root / "usr/local/sbin/mcp-create-ops", os.X_OK)
+    lib = root / "usr/local/lib/mcp-create"
+    assert (lib / "from").read_text() == "192.0.2.70\n"
+    assert (lib / "mcp-ops.pub").read_text() == (out / "ssh/mcp-ops.pub").read_text()
+    assert not (lib / "mcp-ops").exists()  # public keys only
+    want = {
+        "ssh_key": "/etc/mcp-proxmox-secure/ssh/mcp-create",
+        "storage": "tank",
+        "template_storage": "local",
+        "bridge": "vmbr0",
+        "hosts": {"nodo1": "192.0.2.51", "nodo2": "192.0.2.50"},
+    }
+    assert tomllib.loads((out / "config.toml").read_text())["create"] == want
+
+    r = run(env, out, "--guests", "none")  # a rerun keeps it
+    assert r.returncode == 0, r.stderr
+    assert tomllib.loads((out / "config.toml").read_text())["create"] == want
+
+    (tmp_path / "acl.json").write_text(
+        """[{"path":"/pool/mcp-created","type":"token","ugid":"mcp@pve!ops","roleid":"MCPCreateCT"},
+        {"path":"/","type":"user","ugid":"mcp@pve","roleid":"MCPRead"},
+        {"path":"/storage/x","type":"user","ugid":"someone@pve","roleid":"MCPCreateDisk"}]"""
+    )
+    assert run(env, out, "--guests", "none", "--create-lxc", "no").returncode == 0
+    deleted = [line for line in log.read_text().splitlines() if "acl delete" in line]
+    assert deleted == ["pveum acl delete /pool/mcp-created -token mcp@pve!ops -role MCPCreateCT"]
+    assert keys.read_text() == "ssh-rsa AAAAother root@nodo2\n" and not lib.exists()
+    keys.write_text("ssh-ed25519 AAAAx mcp-create\n")  # a node that could not be reached last time
+    assert run(env, out, "--guests", "none", "--create-lxc", "no").returncode == 0
+    assert keys.read_text() == ""
+    assert "create" not in tomllib.loads((out / "config.toml").read_text())
+
+
 def test_new_lxc_with_a_leftover_replication_job_is_warned_not_reused(env, tmp_path):
     (tmp_path / "repl").touch()  # a job 110-0 left from an earlier guest 110
     r = subprocess.run(
@@ -681,6 +750,8 @@ def test_every_run_updates_the_roles(env, tmp_path):
     log = Path(env["LOG"]).read_text()
     assert log.count("role add MCPHARules -privs Sys.Console") == 2
     assert log.count("acl modify / -token mcp@pve!ops -role MCPHARules -propagate 0") == 2
+    # an ACL on /nodes replaces what / grants there: without MCPRead every node read is a 403
+    assert "acl modify /nodes -user mcp@pve -role MCPRead,MCPPower" in Path(env["LOG"]).read_text()
 
 
 def test_add_client_creates_one_more_named_token(env, tmp_path):
