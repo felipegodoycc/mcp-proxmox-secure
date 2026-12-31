@@ -707,7 +707,7 @@ def test_growing_storage_shares_the_node_script_with_maintenance(env, tmp_path):
     assert keys.read_text() == "" and sections() == set()
 
 
-def test_node_commands_must_be_named_and_are_removable(env, tmp_path):
+def test_node_commands_are_opt_in_and_removable(env, tmp_path):
     root = tmp_path / "noderoot"
     for d in ("root/.ssh", "usr/local/sbin", "usr/local/lib", "etc/systemd/system", "etc/ssh"):
         (root / d).mkdir(parents=True)
@@ -721,10 +721,11 @@ def test_node_commands_must_be_named_and_are_removable(env, tmp_path):
     out, script = tmp_path / "cfg", root / "usr/local/sbin/mcp-node-shell"
     where = ["--create-storage", "tank", "--create-template-storage", "local", "--create-bridge", "vmbr0"]
 
+    assert run(env, out, "--guests", "none").returncode == 0
+    assert "mcp-shell" not in keys.read_text() and not script.exists()  # off unless asked
     r = run(env, out, "--guests", "none", "--permissions", "all", *where)
     assert r.returncode == 0, r.stderr
-    assert "pair-guests" in r.stdout and "node-commands" not in r.stdout  # "all" does not imply it
-    assert "mcp-shell" not in keys.read_text() and not script.exists()
+    assert "pair-guests node-commands" in r.stdout and "mcp-shell" in keys.read_text() and script.exists()
 
     r = run(env, out, "--guests", "none", "--permissions", "power,node-commands")
     assert r.returncode == 0, r.stderr

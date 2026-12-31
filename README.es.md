@@ -132,7 +132,7 @@ Si un LXC con HA no calza con tu instalación, puedes instalar el servidor en un
 ## Elegir permisos
 
 En la primera ejecución el instalador explica cada permiso, con lo que necesita y lo que arriesga, y pregunta
-cuáles dar: `all` (todos menos `node-commands`, que hay que nombrar), `none` (solo lectura) o una lista. El servidor solo expone las herramientas de lo que
+cuáles dar: `all` (todos, incluido [root en los nodos](#comandos-en-los-nodos-opcional)), `none` (solo lectura) o una lista. El servidor solo expone las herramientas de lo que
 diste, así que el asistente no ve las demás. La lectura siempre está activa.
 
 | Permiso | Para qué | Necesita | Herramientas |
@@ -296,7 +296,7 @@ de Proxmox, después de que apruebas su texto exacto en Telegram. Los comandos q
 Cómo: una llave SSH más, `mcp-shell`, en el `authorized_keys` de root de cada nodo, aceptada solo desde la IP del
 servidor y ejecutada a través de `/usr/local/sbin/mcp-node-shell`, que registra el comando y lo ejecuta.
 
-Viene apagado, y `--permissions all` no lo incluye. Para activarlo, ejecuta de nuevo el instalador y agrega
+Viene apagado; `--permissions all` lo incluye. Para activarlo, ejecuta de nuevo el instalador y agrega
 `node-commands` a la lista que muestra:
 
 ```bash

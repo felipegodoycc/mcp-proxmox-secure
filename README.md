@@ -138,7 +138,7 @@ If an LXC with HA does not fit your setup, you can install the server on a Proxm
 ## Choosing permissions
 
 On the first run the installer explains each permission, with what it needs and what it risks, and asks which
-ones to grant: `all` (everything but `node-commands`, which you must name), `none` (read only) or a list. The server only exposes the tools of what you granted, so
+ones to grant: `all` (which includes [root on the nodes](#commands-on-the-nodes-optional)), `none` (read only) or a list. The server only exposes the tools of what you granted, so
 the assistant does not see the others. Reading is always on.
 
 | Permission | What for | Needs | Tools |
@@ -299,7 +299,7 @@ node, after you approve its exact text in Telegram. Commands that only read need
 How: one more SSH key, `mcp-shell`, in root's `authorized_keys` on every node, accepted only from the server's IP
 and run through `/usr/local/sbin/mcp-node-shell`, which logs the command and executes it.
 
-It is off by default, and `--permissions all` does not include it. To turn it on, re-run the installer and add
+It is off by default; `--permissions all` includes it. To turn it on, re-run the installer and add
 `node-commands` to the list it shows:
 
 ```bash
