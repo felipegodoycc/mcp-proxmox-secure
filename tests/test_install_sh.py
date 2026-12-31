@@ -707,6 +707,52 @@ def test_growing_storage_shares_the_node_script_with_maintenance(env, tmp_path):
     assert keys.read_text() == "" and sections() == set()
 
 
+def test_node_commands_must_be_named_and_are_removable(env, tmp_path):
+    root = tmp_path / "noderoot"
+    for d in ("root/.ssh", "usr/local/sbin", "usr/local/lib", "etc/systemd/system", "etc/ssh"):
+        (root / d).mkdir(parents=True)
+    (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAnode root@node\n")
+    for name in ("systemctl", "logger"):
+        (tmp_path / "bin" / name).write_text(f'#!/bin/bash\necho "{name} $*" >>"$LOG"\n')
+        (tmp_path / "bin" / name).chmod(0o755)
+    keys = root / "root/.ssh/authorized_keys"
+    keys.write_text("ssh-rsa AAAAother root@nodo2\n")
+    env = {**env, "MCP_NODE_ROOT": str(root)}
+    out, script = tmp_path / "cfg", root / "usr/local/sbin/mcp-node-shell"
+    where = ["--create-storage", "tank", "--create-template-storage", "local", "--create-bridge", "vmbr0"]
+
+    r = run(env, out, "--guests", "none", "--permissions", "all", *where)
+    assert r.returncode == 0, r.stderr
+    assert "pair-guests" in r.stdout and "node-commands" not in r.stdout  # "all" does not imply it
+    assert "mcp-shell" not in keys.read_text() and not script.exists()
+
+    r = run(env, out, "--guests", "none", "--permissions", "power,node-commands")
+    assert r.returncode == 0, r.stderr
+    assert "permissions: power node-commands" in r.stdout and granted(out) == ["power"]
+    lines = keys.read_text().splitlines()
+    assert len(lines) == 2 and lines[1].startswith(
+        r'command="/usr/local/sbin/mcp-node-shell \"$SSH_ORIGINAL_COMMAND\"",restrict,from="192.0.2.70" ssh-ed25519 '
+    )
+    assert tomllib.loads((out / "config.toml").read_text())["shell"] == {
+        "ssh_key": "/etc/mcp-proxmox-secure/ssh/mcp-shell",
+        "hosts": {"nodo1": "192.0.2.51", "nodo2": "192.0.2.50"},
+    }
+    assert "192.0.2.50 ssh-ed25519 AAAAnode" in (out / "ssh/known_hosts").read_text()
+    # what sshd does with that line: the forced command, through the shell, with the client's command in the variable
+    forced = lines[1].split('",restrict')[0].removeprefix('command="').replace('\\"', '"')
+    forced = forced.replace("/usr/local/sbin/mcp-node-shell", str(script))
+    cmd = "echo \"a  b\" '$HOME' | tr a z; exit 3"
+    r = subprocess.run(["bash", "-c", forced], env={**env, "SSH_ORIGINAL_COMMAND": cmd}, capture_output=True, text=True)
+    assert (r.stdout, r.returncode) == ("z  b $HOME\n", 3)
+
+    assert run(env, out, "--guests", "none").returncode == 0  # a rerun keeps it, once
+    assert keys.read_text().splitlines() == lines and (out / "ssh/mcp-shell").exists()
+    assert run(env, out, "--guests", "none", "--permissions", "power").returncode == 0
+    assert keys.read_text() == "ssh-rsa AAAAother root@nodo2\n" and not script.exists()
+    assert not (out / "ssh/mcp-shell").exists()
+    assert "shell" not in tomllib.loads((out / "config.toml").read_text())
+
+
 def test_lxc_creation_is_opt_in_kept_and_removable(env, tmp_path):
     out, root = tmp_path / "cfg", tmp_path / "noderoot"
     for d in ("root/.ssh", "usr/local/sbin", "usr/local/lib", "etc/ssh"):
@@ -909,7 +955,7 @@ def test_reconfigure_permissions_explains_and_asks(env, tmp_path):
     os.close(slave)
     assert r.returncode == 0, r.stderr
     assert "'power,rooot' is not valid" in r.stderr and granted(out) == ["power", "commands"]
-    for name in [*LEGACY, "node-maintenance", "grow-storage", "create-lxc", "pair-guests"]:
+    for name in [*LEGACY, "node-maintenance", "grow-storage", "create-lxc", "pair-guests", "node-commands"]:
         assert f"\n  {name} " in r.stdout, name
 
 

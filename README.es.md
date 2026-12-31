@@ -54,6 +54,7 @@ Cada guest recibe dos usuarios SSH restringidos. Sus llaves quedan fijadas en `a
 | 2, impacto | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (apagar, reiniciar), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, con snapshot previo para comandos |
 | 3, nodos (opcional) | `node_maintenance_status` (lectura), `node_upgrade` | Telegram para `node_upgrade`; ver [Mantenimiento de nodos](#mantenimiento-de-nodos-opcional) |
 | 3, almacenamiento del nodo (opcional) | `node_zfs_grow` | Telegram, no reversible; ver [Ampliar un pool ZFS](#ampliar-un-pool-zfs-opcional) |
+| 3, shell en los nodos (opcional) | `node_run_command` | Telegram, texto exacto, **sin snapshot**; ver [Comandos en los nodos](#comandos-en-los-nodos-opcional) |
 | Crear LXC (opcional) | `lxc_create_options` (lectura); `lxc_template_download`, `lxc_create`, `lxc_pair` | Telegram, salvo la lectura; ver [Crear contenedores LXC](#crear-contenedores-lxc-opcional) y [Parear contenedores existentes](#parear-contenedores-existentes-opcional) |
 | 3, cluster completo | `cluster_shutdown`, `cluster_ha_restore` | Telegram; ver [Apagado planificado del cluster](#apagado-planificado-del-cluster) |
 | Home Assistant OS (opcional) | `ha_status`, `ha_updates`, `ha_log` (lectura); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram para cambios, con snapshot previo de la VM; ver [Home Assistant OS](#home-assistant-os-opcional) |
@@ -65,7 +66,7 @@ su espacio sin asignar, thin pools de LVM y pools ZFS con tamaño, salud y dispo
 (`Sys.Audit`, que ya tiene). La API de Proxmox no lista los volúmenes lógicos LVM normales, así que la
 herramienta tampoco.
 
-A propósito no hay herramientas para borrar ni reducir guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; apagar todos los nodos solo existe para un apagado planificado del cluster completo; otros servicios del host quedan fuera.
+Aparte de los comandos que tú mismo apruebas, a propósito no hay herramientas para borrar ni reducir guests, discos o almacenamiento, ni para cambiar firewall, permisos o la red del cluster. Actualizar nodos es opcional y viene apagado; apagar todos los nodos solo existe para un apagado planificado del cluster completo; cualquier otra cosa en el host necesita el `node_run_command` opcional.
 
 La salida de las lecturas pasa por un enmascarado de secretos de mejor esfuerzo (contraseñas, tokens, llaves, credenciales en URLs). Leer un archivo de configuración con credenciales requiere `guest_run_command`, o sea, tu aprobación.
 
@@ -104,7 +105,7 @@ La configuración vive en el LXC, no en los nodos. Ejecuta el instalador de nuev
 ### Por qué un LXC con HA
 
 - **Sobrevive a la caída de un nodo.** Si cae el nodo del LXC, HA lo arranca en otro nodo desde la última copia replicada de su disco. El servidor conoce la API de todos los nodos y pasa al siguiente cuando uno no responde, y llega a los guests por SSH a su propia IP, así que nada en él depende de un nodo en particular.
-- **Los hipervisores quedan limpios.** Los nodos no reciben software extra ni guardan secretos del MCP. El LXC no tiene root sobre los nodos salvo que actives el [mantenimiento de nodos](#mantenimiento-de-nodos-opcional), la [ampliación de pools ZFS](#ampliar-un-pool-zfs-opcional), la [creación de LXC](#crear-contenedores-lxc-opcional) o el [pareo de contenedores existentes](#parear-contenedores-existentes-opcional), con llaves amarradas a un script cada una: si no, el pareo, que necesita root, se hace solo desde el nodo donde ejecutas el instalador.
+- **Los hipervisores quedan limpios.** Los nodos no reciben software extra ni guardan secretos del MCP. El LXC no tiene root sobre los nodos salvo que actives el [mantenimiento de nodos](#mantenimiento-de-nodos-opcional), la [ampliación de pools ZFS](#ampliar-un-pool-zfs-opcional), la [creación de LXC](#crear-contenedores-lxc-opcional) o el [pareo de contenedores existentes](#parear-contenedores-existentes-opcional), con llaves amarradas a un script cada una, o los [comandos en los nodos](#comandos-en-los-nodos-opcional), cuya llave no tiene restricciones: si no, el pareo, que necesita root, se hace solo desde el nodo donde ejecutas el instalador.
 - **Un fallo en el servidor queda dentro de un contenedor.** Un LXC sin privilegios es una barrera más entre un atacante y el cluster.
 
 ### Límites
@@ -131,7 +132,7 @@ Si un LXC con HA no calza con tu instalación, puedes instalar el servidor en un
 ## Elegir permisos
 
 En la primera ejecución el instalador explica cada permiso, con lo que necesita y lo que arriesga, y pregunta
-cuáles dar: `all` (todos), `none` (solo lectura) o una lista. El servidor solo expone las herramientas de lo que
+cuáles dar: `all` (todos menos `node-commands`, que hay que nombrar), `none` (solo lectura) o una lista. El servidor solo expone las herramientas de lo que
 diste, así que el asistente no ve las demás. La lectura siempre está activa.
 
 | Permiso | Para qué | Necesita | Herramientas |
@@ -147,8 +148,9 @@ diste, así que el asistente no ve las demás. La lectura siempre está activa.
 | `grow-storage` | Ampliar un pool ZFS que está sobre un volumen LVM; ver [Ampliar un pool ZFS](#ampliar-un-pool-zfs-opcional) | La misma llave SSH y script que `node-maintenance` | `node_zfs_grow` |
 | `create-lxc` | Crear contenedores; ver [Crear contenedores LXC](#crear-contenedores-lxc-opcional) | Cuatro roles, cada uno en una ruta, y una llave SSH root en los nodos, un script | `lxc_*` |
 | `pair-guests` | Parear contenedores que ya existen; ver [Parear contenedores existentes](#parear-contenedores-existentes-opcional) | La misma llave SSH y script que `create-lxc` | `lxc_pair` |
+| `node-commands` | Ejecutar cualquier comando como root en los nodos; ver [Comandos en los nodos](#comandos-en-los-nodos-opcional) | Llave SSH root **sin restricciones** en los nodos | `node_run_command` |
 
-Los cuatro últimos vienen apagados. Home Assistant es una opción aparte (`--homeassistant`).
+Los cinco últimos vienen apagados. Home Assistant es una opción aparte (`--homeassistant`).
 
 > [!WARNING]
 > Sin `snapshots`, los comandos aprobados y los cambios en Home Assistant se ejecutan sin forma automática de
@@ -270,6 +272,40 @@ Viene apagado. Para activarlo, ejecuta de nuevo el instalador y agrega `grow-sto
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- \
   --server lxc --guests none --reconfigure permissions
 ```
+
+## Comandos en los nodos (opcional)
+
+Hay trabajo que solo existe en el hipervisor: leer sus sensores, instalar un exportador, editar un archivo de `/etc`.
+Con el permiso `node-commands`, `node_run_command(node, command)` ejecuta un comando de shell como root en un nodo
+de Proxmox, después de que apruebas su texto exacto en Telegram. Los comandos que solo leen también se aprueban.
+
+> [!WARNING]
+> **Es el permiso más amplio que hay.** La aprobación la exige el servidor, no el nodo: la llave en sí acepta
+> cualquier comando. Quien tome el control del servidor tiene, sin Telegram, root en todos los nodos, y con eso
+> todos los guests, discos y respaldos que los nodos alcanzan. Elegir solo algunos nodos no ayudaría, porque los
+> nodos de Proxmox tienen SSH root entre sí. Los demás permisos mantienen al servidor lejos de eso; este no.
+
+- **No hay snapshot de un nodo** ni forma automática de volver atrás. El mensaje lo dice. Pide que el comando
+  respalde lo que edita, y ten tus propios respaldos fuera del cluster.
+- Un comando con caracteres invisibles o de control se rechaza: lo que lees en Telegram es lo que se ejecuta.
+- El servidor espera hasta 30 minutos. Si se corta la conexión o se acaba el tiempo, el comando puede seguir
+  corriendo en el nodo: el resultado lo avisa.
+- Cada comando queda en la auditoría del servidor y en el journal del nodo (`journalctl -t mcp-node-shell`). Root
+  puede borrar ese journal: es un registro, no una protección.
+
+Cómo: una llave SSH más, `mcp-shell`, en el `authorized_keys` de root de cada nodo, aceptada solo desde la IP del
+servidor y ejecutada a través de `/usr/local/sbin/mcp-node-shell`, que registra el comando y lo ejecuta.
+
+Viene apagado, y `--permissions all` no lo incluye. Para activarlo, ejecuta de nuevo el instalador y agrega
+`node-commands` a la lista que muestra:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- \
+  --server lxc --guests none --reconfigure permissions
+```
+
+Apágalo de la misma forma cuando ya no lo necesites: el instalador quita la llave de los nodos y borra la copia
+del servidor.
 
 ## Crear contenedores LXC (opcional)
 
@@ -554,7 +590,7 @@ Mantén el servidor en tu LAN o en una VPN como Tailscale, y activa TLS (`tls_ce
 Lee [SECURITY.md](SECURITY.md) (en inglés) antes de desplegar. En resumen:
 
 - Es el guest, no el servidor, quien decide qué puede hacer la llave de lectura.
-- La llave ops es root en cada guest que la tiene, y vive en el servidor. Quien tome el servidor puede usarla **sin** Telegram. Trata la máquina que lo corre como un jump host: mínima, actualizada y no expuesta.
+- La llave ops es root en cada guest que la tiene, y vive en el servidor. Quien tome el servidor puede usarla **sin** Telegram. Trata la máquina que lo corre como un jump host: mínima, actualizada y no expuesta. Con `node-commands` activo, lo mismo vale para root en todos los nodos de Proxmox.
 - El motivo que aparece en Telegram lo escribe el modelo. Juzga el comando, no la historia.
 
 ## Hoja de ruta

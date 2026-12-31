@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Optional permission `node-commands` (off by default, and not included in `--permissions all`): `node_run_command` runs one shell command as root on a Proxmox node after approval of its exact text in Telegram. There is no snapshot of a node. **It needs an unrestricted root SSH key (`mcp-shell`) on every node, so a compromised server is root on the whole cluster**; see the README before turning it on. Existing installations: re-run the installer with `--reconfigure permissions`.
 - Fix: the installer stopped with `Host key verification failed` when it had to reach a node whose key is only in `/etc/pve/nodes/<node>/ssh_known_hosts`, where Proxmox VE 9 keeps it. It now uses that file, as Proxmox does, and checks root SSH to every node before changing anything when a permission needs a script on the nodes.
 - Fix: `cluster_shutdown` failed with `Temporary failure in name resolution` and left the nodes up when the DNS server was one of the HA guests it had just stopped: the Telegram notice before the node shutdowns is now best-effort.
 - Turning off a permission that uses a root key on the nodes now also deletes the server's private key, so a line left on a node the installer could not reach opens nothing.

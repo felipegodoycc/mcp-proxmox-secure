@@ -54,6 +54,7 @@ Each guest gets two locked-down SSH users. Their keys are pinned in `authorized_
 | 2, impact | `guest_restart_service`, `guest_restart_container`, `guest_upgrade_packages`, `guest_run_command`, `guest_power` (shutdown, reboot), `guest_rollback`, `guest_configure`, `guest_resize_disk`, `replication_create`, `replication_run`, `cluster_ha_rule_set`, `mcp_update` | Telegram, snapshot first for commands |
 | 3, nodes (optional) | `node_maintenance_status` (read), `node_upgrade` | Telegram for `node_upgrade`; see [Node maintenance](#node-maintenance-optional) |
 | 3, node storage (optional) | `node_zfs_grow` | Telegram, not reversible; see [Growing a ZFS pool](#growing-a-zfs-pool-optional) |
+| 3, node shell (optional) | `node_run_command` | Telegram, exact text, **no snapshot**; see [Commands on the nodes](#commands-on-the-nodes-optional) |
 | LXC creation (optional) | `lxc_create_options` (read); `lxc_template_download`, `lxc_create`, `lxc_pair` | Telegram, except the read; see [Creating LXC containers](#creating-lxc-containers-optional) and [Pairing existing containers](#pairing-existing-containers-optional) |
 | 3, whole cluster | `cluster_shutdown`, `cluster_ha_restore` | Telegram; see [Planned cluster shutdown](#planned-cluster-shutdown) |
 | Home Assistant OS (optional) | `ha_status`, `ha_updates`, `ha_log` (read); `ha_update_install`, `ha_app_restart`, `ha_restart`, `ha_backup` | Telegram for changes, snapshot of the VM first; see [Home Assistant OS](#home-assistant-os-optional) |
@@ -71,7 +72,7 @@ Which of these exist depends on [the permissions you grant](#choosing-permission
 LVM thin pools, and ZFS pools with size, health and devices. It uses the read token (`Sys.Audit`, which it
 already has). The Proxmox API does not list plain LVM logical volumes, so neither does the tool.
 
-There is deliberately no tool to delete or shrink guests, disks or storage, or to change firewall rules, permissions or cluster networking. Node upgrades are optional and off by default; shutting down every node is only for a planned power-off of the whole cluster; other host services are out of scope.
+Apart from the commands you approve yourself, there is deliberately no tool to delete or shrink guests, disks or storage, or to change firewall rules, permissions or cluster networking. Node upgrades are optional and off by default; shutting down every node is only for a planned power-off of the whole cluster; anything else on the hosts needs the optional `node_run_command`.
 
 Output from read tools goes through best-effort secret masking (passwords, tokens, keys, credentials in URLs). Reading a configuration file with credentials needs `guest_run_command`, so it needs your approval.
 
@@ -110,7 +111,7 @@ The configuration lives in the LXC, not on the nodes. Run the installer again, f
 ### Why an LXC with HA
 
 - **It survives a node failure.** If the LXC's node goes down, HA restarts it on another node, from the last replicated copy of its disk. The server talks to every node's API and moves on to the next one when a node does not answer, and it reaches guests over SSH by their own IP, so nothing in it is tied to one node.
-- **The hypervisors stay clean.** The nodes get no extra software and keep no MCP secrets. The LXC gets no root on the nodes unless you turn on [node maintenance](#node-maintenance-optional), [growing ZFS pools](#growing-a-zfs-pool-optional), [LXC creation](#creating-lxc-containers-optional) or [pairing of existing containers](#pairing-existing-containers-optional), with keys pinned to one script each: otherwise pairing, which needs root, happens only from the node you run the installer on.
+- **The hypervisors stay clean.** The nodes get no extra software and keep no MCP secrets. The LXC gets no root on the nodes unless you turn on [node maintenance](#node-maintenance-optional), [growing ZFS pools](#growing-a-zfs-pool-optional), [LXC creation](#creating-lxc-containers-optional) or [pairing of existing containers](#pairing-existing-containers-optional), with keys pinned to one script each, or [commands on the nodes](#commands-on-the-nodes-optional), whose key is unrestricted: otherwise pairing, which needs root, happens only from the node you run the installer on.
 - **A bug in the server stays in a container.** An unprivileged LXC is one more wall between an attacker and the cluster.
 
 ### Limits
@@ -137,7 +138,7 @@ If an LXC with HA does not fit your setup, you can install the server on a Proxm
 ## Choosing permissions
 
 On the first run the installer explains each permission, with what it needs and what it risks, and asks which
-ones to grant: `all`, `none` (read only) or a list. The server only exposes the tools of what you granted, so
+ones to grant: `all` (everything but `node-commands`, which you must name), `none` (read only) or a list. The server only exposes the tools of what you granted, so
 the assistant does not see the others. Reading is always on.
 
 | Permission | What for | Needs | Tools |
@@ -153,8 +154,9 @@ the assistant does not see the others. Reading is always on.
 | `grow-storage` | Grow a ZFS pool that sits on an LVM volume; see [Growing a ZFS pool](#growing-a-zfs-pool-optional) | The same SSH key and script as `node-maintenance` | `node_zfs_grow` |
 | `create-lxc` | Create containers; see [Creating LXC containers](#creating-lxc-containers-optional) | Four roles, each on one path, and a root SSH key on the nodes, one script | `lxc_*` |
 | `pair-guests` | Pair containers that already exist; see [Pairing existing containers](#pairing-existing-containers-optional) | The same SSH key and script as `create-lxc` | `lxc_pair` |
+| `node-commands` | Run any command as root on the nodes; see [Commands on the nodes](#commands-on-the-nodes-optional) | **Unrestricted** root SSH key on the nodes | `node_run_command` |
 
-The last four are off by default. Home Assistant is a separate option (`--homeassistant`).
+The last five are off by default. Home Assistant is a separate option (`--homeassistant`).
 
 > [!WARNING]
 > Without `snapshots`, approved commands and Home Assistant changes run with no automatic way back. The
@@ -273,6 +275,40 @@ It is off by default. To turn it on, re-run the installer and add `grow-storage`
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- \
   --server lxc --guests none --reconfigure permissions
 ```
+
+## Commands on the nodes (optional)
+
+Some work only exists on the hypervisor: reading its sensors, installing an exporter, editing a file in `/etc`.
+With the `node-commands` permission, `node_run_command(node, command)` runs one shell command as root on a Proxmox
+node, after you approve its exact text in Telegram. Commands that only read need approval too.
+
+> [!WARNING]
+> **This is the widest permission there is.** The approval is enforced by the server, not by the node: the key
+> itself accepts any command. Someone who takes over the server has, without Telegram, root on every node, and
+> with it every guest, disk and backup the nodes can reach. Choosing only some nodes would not help, because
+> Proxmox nodes have root SSH to each other. The other permissions keep the server away from that; this one does not.
+
+- **There is no snapshot of a node** and no automatic way back. The message says so. Ask for a command that backs
+  up what it edits, and keep your own backups outside the cluster.
+- A command with invisible or control characters is refused, so what you read in Telegram is what runs.
+- The server waits up to 30 minutes. If the connection drops or the time runs out, the command may still be
+  running on the node: the result says so.
+- Every command is in the server's audit log and in the node's journal (`journalctl -t mcp-node-shell`). Root can
+  erase that journal, so it is a record, not a protection.
+
+How: one more SSH key, `mcp-shell`, in root's `authorized_keys` on every node, accepted only from the server's IP
+and run through `/usr/local/sbin/mcp-node-shell`, which logs the command and executes it.
+
+It is off by default, and `--permissions all` does not include it. To turn it on, re-run the installer and add
+`node-commands` to the list it shows:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/felipegodoycc/mcp-proxmox-secure/main/pve/install.sh)" -- \
+  --server lxc --guests none --reconfigure permissions
+```
+
+Turn it off the same way when you no longer need it: the installer removes the key from the nodes and deletes the
+server's copy.
 
 ## Creating LXC containers (optional)
 
@@ -540,7 +576,7 @@ Keep the server on your LAN or a VPN such as Tailscale, and enable TLS (`tls_cer
 Read [SECURITY.md](SECURITY.md) before you deploy. In short:
 
 - The guest, not the server, decides what the read key may do.
-- The ops key is root on every guest that has it, and it lives on the server. Anyone who takes over the server can use it **without** Telegram. Treat the machine that runs it like a jump host: minimal, patched, not exposed.
+- The ops key is root on every guest that has it, and it lives on the server. Anyone who takes over the server can use it **without** Telegram. Treat the machine that runs it like a jump host: minimal, patched, not exposed. With `node-commands` on, the same goes for root on every Proxmox node.
 - The reason shown in Telegram is written by the model. Judge the command, not the story.
 
 ## Roadmap

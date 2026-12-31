@@ -45,6 +45,8 @@ class FakeSSH:
     def __init__(self) -> None:
         self.reads: list[tuple[str, ...]] = []
         self.ops_calls: list[str] = []
+        self.shell_calls: list[tuple[str, str]] = []
+        self.shell_reply = Result(0, "done")
         self.node_calls: list[tuple[str, ...]] = []
         self.create_calls: list[tuple[str, ...]] = []
         self.create_reply = Result(0, "done")
@@ -59,6 +61,10 @@ class FakeSSH:
     async def ops(self, host: str, command: str, timeout: int = 1800) -> Result:
         self.ops_calls.append(command)
         return Result(0, "restarted")
+
+    async def shell(self, host: str, command: str, timeout: int = 1800) -> Result:
+        self.shell_calls.append((host, command))
+        return self.shell_reply
 
     async def create(self, host: str, *words: str) -> Result:
         if not all(_WORD.match(w) for w in words):
@@ -118,6 +124,7 @@ def make_ops(tmp_path: Path) -> Ops:
         approval_ttl_minutes=15, snapshot_retention_days=3,
         guests={107: Guest(107, host="192.0.2.7"), 108: Guest(108)},
         ssh_node_key="nk", nodes={"node1": "192.0.2.50"}, grow_hosts={"node1": "192.0.2.50"},
+        ssh_shell_key="sk", shell_hosts={"node1": "192.0.2.50"},
         create=Create("ck", storage="tank", template_storage="local", bridge="vmbr0", hosts={"node1": "192.0.2.50"}),
         ssh_pair_key="ck", pair_hosts={"node1": "192.0.2.50"},
     )  # fmt: skip
