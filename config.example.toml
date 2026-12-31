@@ -55,6 +55,13 @@ retention_days = 3           # automatic "mcpauto-*" snapshots older than this a
 # [grow.hosts]
 # node1 = "192.0.2.10"
 
+# Optional commands on the nodes (permission node-commands): an UNRESTRICTED root key on every node, used only for
+# commands approved in Telegram. Read the README first.
+# [shell]
+# ssh_key = "/etc/mcp-proxmox-secure/ssh/mcp-shell"
+# [shell.hosts]
+# node1 = "192.0.2.10"
+
 # Optional LXC creation (installer option --create-lxc yes): the only storages and bridge new containers may
 # use, and a root key on every node, pinned there to /usr/local/sbin/mcp-create-ops.
 # [create]

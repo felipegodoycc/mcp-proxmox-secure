@@ -14,7 +14,8 @@ def _secret(path: str) -> str:
     return value
 
 
-# node maintenance, growing storage, LXC creation, pairing and Home Assistant: permissions granted by their own sections
+# node maintenance, growing storage, node commands, LXC creation, pairing and Home Assistant: permissions granted by
+# their own sections
 PERMISSIONS = frozenset({"power", "snapshots", "config", "replication", "ha-rules", "cluster-shutdown", "commands"})
 
 
@@ -68,6 +69,9 @@ class Config:
     ssh_node_key: str | None = None
     nodes: dict[str, str] = field(default_factory=dict)
     grow_hosts: dict[str, str] = field(default_factory=dict)  # growing ZFS pools (optional), with the same key
+    # commands on the nodes (optional): an unrestricted root key on every node, node name -> SSH address
+    ssh_shell_key: str | None = None
+    shell_hosts: dict[str, str] = field(default_factory=dict)
     create: Create | None = None  # LXC creation (optional)
     # pairing existing containers (optional): the same root key as LXC creation, node name -> SSH address
     ssh_pair_key: str | None = None
@@ -100,6 +104,7 @@ def load(path: str | Path) -> Config:
     if unknown := permissions - PERMISSIONS:
         raise ValueError(f"[permissions] granted: unknown {', '.join(sorted(unknown))}")
     nodes, grow, pair = raw.get("nodes", {}), raw.get("grow", {}), raw.get("pair", {})
+    shell = raw.get("shell", {})
     hass = raw.get("homeassistant", {})
     approvers = frozenset(int(i) for i in tg["approver_ids"])
     if not approvers:
@@ -132,6 +137,8 @@ def load(path: str | Path) -> Config:
         ssh_node_key=nodes.get("ssh_key") or grow.get("ssh_key"),
         nodes=dict(nodes.get("hosts", {})) if nodes.get("ssh_key") else {},
         grow_hosts=dict(grow.get("hosts", {})) if grow.get("ssh_key") else {},
+        ssh_shell_key=shell.get("ssh_key"),
+        shell_hosts=dict(shell.get("hosts", {})) if shell.get("ssh_key") else {},
         create=Create(**raw["create"]) if "create" in raw else None,
         ssh_pair_key=pair.get("ssh_key"),
         pair_hosts=dict(pair.get("hosts", {})) if pair.get("ssh_key") else {},

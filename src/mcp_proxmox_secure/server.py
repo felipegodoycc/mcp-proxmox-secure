@@ -10,6 +10,7 @@ Levels:
   3 node     - upgrade one Proxmox node (HA maintenance mode, apt dist-upgrade,
                reboot if needed), after approval, through mcp-node-ops on the node.
                Also there, and optional: grow a ZFS pool that sits on an LVM volume.
+               A separate option, node_run_command, runs any approved command as root on a node.
   3 cluster  - planned power-off of the whole cluster: stop every HA resource (saving
                its state), shut down all nodes; restore the saved HA states after power-on.
   lxc_*      - optional: download a template, create an unprivileged LXC in the pool
@@ -17,8 +18,8 @@ Levels:
                lxc_pair take any other unprivileged LXC too.
   ha_*       - optional Home Assistant OS through its REST API: reads, and a closed
                list of actions after approval with a snapshot of its VM first.
-Nothing here deletes or shrinks guests, disks or storage, or changes firewall,
-permissions or cluster networking.
+Apart from approved free commands, nothing here deletes or shrinks guests, disks or storage,
+or changes firewall, permissions or cluster networking.
 """
 
 from __future__ import annotations
@@ -111,6 +112,7 @@ TOOL_PERMISSION = {
     "node_maintenance_status": "node-maintenance",
     "node_upgrade": "node-maintenance",
     "node_zfs_grow": "grow-storage",
+    "node_run_command": "node-commands",
 }
 
 # The same for queued actions, by kind: one requested before a permission was taken away must not run after.
@@ -127,6 +129,7 @@ KIND_PERMISSION = {
     "ssh": "commands",
     "node_upgrade": "node-maintenance",
     "pool_grow": "grow-storage",
+    "node_ssh": "node-commands",
     "lxc_template_download": "create-lxc",
     "lxc_create": "create-lxc",
 }  # lxc_pair: see Ops.pair_host
@@ -143,6 +146,8 @@ reading logs and status before proposing a change. In explanation, say plainly
 what the action will do and what it interrupts; in reason, why it is needed. The
 approver reads both, in the user's language. Do not read secrets or configuration files with
 credentials unless the user asked for it; that requires guest_run_command.
+node_run_command, when present, is root on a hypervisor with no snapshot: use it only
+when no other tool fits, and say in explanation how to undo what it changes.
 If a tool you need does not exist, its permission may be off: mcp_version lists
 them. Tell the user, who can change them with the installer; do not work around it."""
 
@@ -455,6 +460,7 @@ class Ops:
             **granted,
             "node-maintenance": bool(self.cfg.nodes),
             "grow-storage": bool(self.cfg.grow_hosts),
+            "node-commands": bool(self.cfg.shell_hosts),
             "create-lxc": self.cfg.create is not None,
             "pair-guests": bool(self.cfg.pair_hosts),
         }
@@ -568,6 +574,12 @@ class Ops:
             if code in (124, 255):
                 out += "\nIt may have run: check node_storage before anything else."
             return out if code == 0 else f"FAILED: exit code {code}: {out}"
+        if a.kind == "node_ssh":
+            res = await self.ssh.shell(self.cfg.shell_hosts[a.params["node"]], a.params["command"])
+            text = f"exit code {res.exit_code}\n{redact(res.output)}"
+            if res.exit_code in (124, 255):
+                text += "\nIt may have run, or still be running: check the node before requesting it again."
+            return text if res.exit_code == 0 else f"FAILED: {text}"
         if a.kind == "cluster_shutdown":
             return await self.shutdown_cluster(a)
         if a.kind == "cluster_ha_restore":
@@ -1502,6 +1514,33 @@ def build(ops: Ops) -> MCPServer:
         params = {"node": node, "pool": pool, "add_gib": add_gib, "lv_uuid": lv_uuid, "lv_size": lv_size}
         return await ops.request(ctx, "node_zfs_grow", 0, "pool_grow", params, reason, what, target=f"node {node}",
                                  explanation=explanation, fixed=fixed)  # fmt: skip
+
+    @mcp.tool(annotations=IMPACT)
+    async def node_run_command(
+        ctx: Context,
+        node: Node,
+        command: Annotated[str, Field(min_length=1, max_length=2000)],
+        explanation: Explanation,
+        reason: Reason,
+    ) -> str:
+        """Request one shell command, run as root on a Proxmox node (the hypervisor). The approver sees the exact text.
+
+        Needs human approval, also for commands that only read. There is NO snapshot of a node: say in
+        explanation how to undo what it changes. Prefer any other tool that fits, and guest_run_command for
+        anything inside a guest. No terminal: use non-interactive options. Stops waiting after 30 minutes.
+        """
+        host = ops.cfg.shell_hosts.get(node)
+        if host is None:
+            raise ToolError(f"node {node} is not set up for commands; re-run the installer")
+        # invisible or direction-changing characters could make the approver read another command
+        if any(not c.isprintable() and c not in "\n\t" for c in command):
+            raise ToolError("the command has invisible or control characters; send plain text")
+        fixed = "⚠️ Runs as ROOT ON THE PROXMOX HOST, not inside a guest. No snapshot and no automatic way back."
+        fixed += " It can affect every guest and, through Proxmox's own SSH, every node of the cluster."
+        params = {"node": node, "command": command}
+        target = f"node {node} ({host})"
+        return await ops.request(ctx, "node_run_command", 0, "node_ssh", params, reason, "run a command as root",
+                                 target=target, code=command, explanation=explanation, fixed=fixed)  # fmt: skip
 
     @mcp.tool(annotations=READ)
     async def action_status(ctx: Context, action_id: Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]) -> str:

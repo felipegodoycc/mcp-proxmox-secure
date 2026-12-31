@@ -49,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg.ssh_timeout,
             cfg.ssh_node_key,
             cfg.create.ssh_key if cfg.create else cfg.ssh_pair_key,
+            cfg.ssh_shell_key,
         ),
         Store(cfg.state_db),
         Telegram(cfg.telegram_bot_token, cfg.telegram_chat_id, cfg.telegram_approvers),

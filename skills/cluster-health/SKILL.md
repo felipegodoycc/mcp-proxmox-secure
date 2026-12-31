@@ -15,7 +15,7 @@ Read-only unless the user asks for maintenance. Report findings ranked by impact
 4. `node_storage` per node: storages close to full, ZFS pools that are not ONLINE or have errors, unassigned space in LVM volume groups. Then `storage_content` on each storage that matters: unexpected volumes, orphaned disks of destroyed guests. Report; deleting is not something these tools do.
 5. `recent_tasks` with errors: failed backups, migrations, starts. `task_log` for the details.
 6. `node_updates` per node: pending updates on the hypervisors.
-7. `node_journal` when a node shows problems.
+7. `node_journal` when a node shows problems. What only a shell can show (sensors, SMART) needs `node_run_command`, if it exists, and an approval each time: join the reads you need in one command.
 
 ## Growing a ZFS pool
 

@@ -46,6 +46,9 @@ def test_example_config_loads(tmp_path: Path) -> None:
     assert cfg.pair_hosts == {} and cfg.ssh_pair_key is None  # pairing existing containers too
     path.write_text(uncomment(text, "pair"))
     assert config.load(path).pair_hosts == {"node1": "192.0.2.10"}
+    assert cfg.shell_hosts == {} and cfg.ssh_shell_key is None  # and commands on the nodes
+    path.write_text(uncomment(text, "shell"))
+    assert config.load(path).shell_hosts == {"node1": "192.0.2.10"}
 
     text = uncomment(text, "homeassistant")
     (tmp_path / "homeassistant-token").write_text("ha-secret\n")
