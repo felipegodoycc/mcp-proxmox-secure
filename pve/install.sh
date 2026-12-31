@@ -57,8 +57,8 @@ Options:
                              explained and asked on the first run, then kept). Comma-separated, from:
                              power, snapshots, config, replication, ha-rules, cluster-shutdown, commands,
                              node-maintenance, grow-storage, create-lxc, pair-guests, node-commands.
-                             What you leave out is revoked. "all" does not include node-commands (root shell
-                             on the nodes): name it
+                             What you leave out is revoked. "all" includes node-commands: a root shell on
+                             the nodes
   --reconfigure telegram|permissions
                              ask those settings again, showing the current ones
   --node-maintenance yes|no  the node-maintenance permission alone: upgrade Proxmox nodes, one at a time, after
@@ -514,9 +514,11 @@ of what you grant. "Risk" is what someone who took over the server could do with
   pair-guests       Pair containers that already exist (not only those it created), without this installer.
                     Needs the same root SSH key and script as create-lxc. Risk: with commands, root in EVERY
                     unprivileged container of the cluster; without it, their status and logs.
-  node-commands     Run any command as root on the Proxmox nodes themselves. Not included in "all": name it.
+  node-commands     Run any command as root on the Proxmox nodes themselves.
                     Needs an UNRESTRICTED root SSH key on every node. No snapshot, no automatic way back.
                     Risk: total. Root on every node, and so every guest, disk and backup they can reach.
+
+"all" grants every permission above, node-commands included.
 
 EOF
 		ask "Permissions (all, none, or a comma-separated list)" permissions "$permissions"
@@ -524,8 +526,7 @@ EOF
 		permissions=${permissions// /}
 	fi
 fi
-# "all" never implies a root shell on the hypervisors
-case $permissions in all) permissions=${all_permissions%,node-commands} ;; none) permissions='' ;; esac
+case $permissions in all) permissions=$all_permissions ;; none) permissions='' ;; esac
 create_clean=$([[ $create_lxc != no && $(cur_permissions) != *@(create-lxc|pair-guests)* ]] || echo 1) # asked to turn it off, or it was on
 # the single-permission flags win over the list
 [[ -n $node_maint ]] || node_maint=$(has node-maintenance && echo yes || echo no)
